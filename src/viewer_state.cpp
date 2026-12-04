@@ -195,6 +195,52 @@ void ViewerStateStore::SaveZoomState(const ZoomState& state) const {
     WriteDword(reg.key, L"CustomZoomMilli", zoomMilli);
 }
 
+std::wstring ViewerStateStore::LoadLastActiveDocument() const {
+    if (m_registryRootKey.empty()) {
+        return {};
+    }
+
+    ScopedRegKey reg;
+    if (RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            SettingsSubKey().c_str(),
+            0,
+            KEY_READ,
+            &reg.key) != ERROR_SUCCESS ||
+        !reg.key) {
+        return {};
+    }
+
+    return ReadString(reg.key, L"LastActiveDocument");
+}
+
+void ViewerStateStore::SaveLastActiveDocument(const std::wstring& filePath) const {
+    if (m_registryRootKey.empty()) {
+        return;
+    }
+
+    ScopedRegKey reg;
+    if (RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            SettingsSubKey().c_str(),
+            0,
+            nullptr,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            nullptr,
+            &reg.key,
+            nullptr) != ERROR_SUCCESS ||
+        !reg.key) {
+        return;
+    }
+
+    if (filePath.empty()) {
+        RegDeleteValueW(reg.key, L"LastActiveDocument");
+    } else {
+        WriteString(reg.key, L"LastActiveDocument", filePath);
+    }
+}
+
 std::optional<DocumentScrollState> ViewerStateStore::LoadDocumentState(const std::wstring& filePath) const {
     if (m_registryRootKey.empty() || filePath.empty()) {
         return std::nullopt;

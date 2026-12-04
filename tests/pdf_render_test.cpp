@@ -294,6 +294,11 @@ int main() {
 
         const auto missingState = reloaded.LoadDocumentState(L"C:\\Docs\\NeverOpened.pdf");
         ASSERT_TRUE(!missingState.has_value(), "Unopened document should return nullopt");
+
+        store.SaveLastActiveDocument(docPath);
+        ASSERT_TRUE(reloaded.LoadLastActiveDocument() == docPath, "LastActiveDocument should persist");
+        store.SaveLastActiveDocument(L"");
+        ASSERT_TRUE(reloaded.LoadLastActiveDocument().empty(), "Clearing LastActiveDocument should remove it");
     }
 
     std::cout << "All pdf_render_test assertions passed. CacheEntries=" << renderer.CacheEntryCount() << "\n";

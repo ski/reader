@@ -237,6 +237,16 @@ bool AppWindow::Create(HINSTANCE instance, int showCmd, const std::wstring& init
 
     if (!initialFilePath.empty()) {
         OpenDocument(initialFilePath);
+    } else {
+        const std::wstring lastDoc = m_stateStore.LoadLastActiveDocument();
+        if (!lastDoc.empty()) {
+            const DWORD attrs = GetFileAttributesW(lastDoc.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                OpenDocument(lastDoc);
+            } else {
+                m_stateStore.SaveLastActiveDocument(L"");
+            }
+        }
     }
 
     ShowWindow(m_frameHwnd, showCmd);
@@ -514,6 +524,7 @@ bool AppWindow::OpenDocument(const std::wstring& filePath) {
     m_renderer.ClearDocument();
     m_document = std::move(nextDoc);
     m_recentFiles.Add(m_document.FilePath());
+    m_stateStore.SaveLastActiveDocument(m_document.FilePath());
     UpdateRecentFilesMenu();
     m_renderer.SetDocument(&m_document);
 
@@ -532,6 +543,7 @@ bool AppWindow::OpenDocument(const std::wstring& filePath) {
 
 void AppWindow::CloseDocument() {
     SaveCurrentDocumentPosition();
+    m_stateStore.SaveLastActiveDocument(L"");
     m_renderer.ClearDocument();
     m_document.Close();
     UpdateScrollBars();

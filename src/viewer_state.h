@@ -29,6 +29,9 @@ public:
     ZoomState LoadZoomState() const;
     void SaveZoomState(const ZoomState& state) const;
 
+    std::wstring LoadLastActiveDocument() const;
+    void SaveLastActiveDocument(const std::wstring& filePath) const;
+
     std::optional<DocumentScrollState> LoadDocumentState(const std::wstring& filePath) const;
     void SaveDocumentState(const std::wstring& filePath, const DocumentScrollState& state) const;
 
