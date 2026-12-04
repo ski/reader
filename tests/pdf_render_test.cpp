@@ -1,4 +1,5 @@
 #include "annotations.h"
+#include "ocr_service.h"
 #include "pdf_document.h"
 #include "recent_files.h"
 #include "renderer.h"
@@ -396,6 +397,19 @@ int main() {
         ASSERT_TRUE(payload.pngBytes[0] == 0x89 && payload.pngBytes[1] == 'P' &&
                     payload.pngBytes[2] == 'N' && payload.pngBytes[3] == 'G',
                     "Encoded PNG should start with PNG signature");
+
+        // 10. Windows.Media.Ocr word & text extraction on Page 1
+        std::vector<uint8_t> ocrPageBgra;
+        ASSERT_TRUE(SUCCEEDED(renderer.RenderPageToBgraBuffer(doc, 0, 1224, 1584, ocrPageBgra)),
+                    "Render Page 1 at 1224x1584 for OCR should succeed");
+        reader::OcrService ocrService;
+        const reader::OcrResultData ocrData = ocrService.RecognizeBgraBuffer(1224, 1584, ocrPageBgra);
+        ASSERT_TRUE(ocrData.ok, "Windows.Media.Ocr should succeed on rendered Page 1");
+        ASSERT_TRUE(!ocrData.words.empty(), "OCR should detect words on Page 1");
+        ASSERT_TRUE(ocrData.text.find(L"Test") != std::wstring::npos ||
+                    ocrData.text.find(L"Page") != std::wstring::npos ||
+                    ocrData.text.find(L"PDF") != std::wstring::npos,
+                    "OCR text should recognize words from Page 1");
     }
 
     std::cout << "All pdf_render_test assertions passed. CacheEntries=" << renderer.CacheEntryCount() << "\n";

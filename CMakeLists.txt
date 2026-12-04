@@ -10,6 +10,8 @@ enable_testing()
 add_library(pdf_viewer_core STATIC
     src/annotations.h
     src/annotations.cpp
+    src/ocr_service.h
+    src/ocr_service.cpp
     src/pdf_document.h
     src/pdf_document.cpp
     src/recent_files.h

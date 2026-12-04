@@ -1,6 +1,7 @@
 #pragma once
 
 #include "annotations.h"
+#include "ocr_service.h"
 #include "pdf_document.h"
 #include "recent_files.h"
 #include "renderer.h"
@@ -77,6 +78,8 @@ private:
     void ShowSelectionContextMenu(int screenX, int screenY);
     void ApplyMarkToActiveSelection(MarkStyle style, MarkColor color);
     void CopySelectedRegionToClipboard();
+    void CopySelectedTextViaOcr();
+    void SnapSelectionToWordsViaOcr();
 
     HINSTANCE m_instance = nullptr;
     HWND m_frameHwnd = nullptr;
@@ -101,6 +104,7 @@ private:
     RecentFilesStore m_recentFiles;
     ViewerStateStore m_stateStore;
     AnnotationStore m_annotations;
+    OcrService m_ocrService;
     PdfDocumentWrapper m_document;
     Renderer m_renderer;
 };

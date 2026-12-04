@@ -54,6 +54,8 @@ enum CommandId : WORD {
     IDM_MARK_CLEAR_SELECTION = 4007,
     IDM_MARK_DELETE = 4008,
     IDM_MARK_COPY_IMAGE = 4020,
+    IDM_MARK_COPY_TEXT = 4021,
+    IDM_MARK_SNAP_WORDS = 4022,
     IDM_MARK_UNDO = 4009,
     IDM_MARK_REDO = 4010,
     IDM_MARK_CLEAR_ALL = 4011,
@@ -303,6 +305,7 @@ void AppWindow::CreateMenusAndAccelerators() {
     AppendMenuW(editMenu.get(), MF_STRING, IDM_MARK_REDO, L"&Redo Mark\tCtrl+Y");
     AppendMenuW(editMenu.get(), MF_SEPARATOR, 0, nullptr);
     AppendMenuW(editMenu.get(), MF_STRING, IDM_MARK_COPY_IMAGE, L"Copy &Image\tCtrl+C");
+    AppendMenuW(editMenu.get(), MF_STRING, IDM_MARK_COPY_TEXT, L"Copy &Text (OCR)\tCtrl+Shift+C");
     AppendMenuW(editMenu.get(), MF_STRING, IDM_MARK_DELETE, L"&Delete Selected Mark\tDel");
     AppendMenuW(editMenu.get(), MF_STRING, IDM_MARK_CLEAR_ALL, L"&Clear All Marks");
 
@@ -330,6 +333,7 @@ void AppWindow::CreateMenusAndAccelerators() {
         { FVIRTKEY | FCONTROL, 'O', IDM_FILE_OPEN },
         { FVIRTKEY | FCONTROL, 'W', IDM_FILE_CLOSE },
         { FVIRTKEY | FCONTROL, 'C', IDM_MARK_COPY_IMAGE },
+        { FVIRTKEY | FCONTROL | FSHIFT, 'C', IDM_MARK_COPY_TEXT },
         { FVIRTKEY | FCONTROL, 'Z', IDM_MARK_UNDO },
         { FVIRTKEY | FCONTROL, 'Y', IDM_MARK_REDO },
         { FVIRTKEY | FCONTROL, VK_OEM_PLUS, IDM_VIEW_ZOOM_IN },
@@ -535,6 +539,7 @@ void AppWindow::UpdateChrome() {
             EnableMenuItem(menu, IDM_MARK_REDO, MF_BYCOMMAND | ((hasDoc && m_annotations.CanRedo()) ? MF_ENABLED : MF_GRAYED));
             const bool hasCopyTarget = hasDoc && (m_renderer.GetActiveSelection().hasSelection || m_selectedMarkId.has_value());
             EnableMenuItem(menu, IDM_MARK_COPY_IMAGE, MF_BYCOMMAND | (hasCopyTarget ? MF_ENABLED : MF_GRAYED));
+            EnableMenuItem(menu, IDM_MARK_COPY_TEXT, MF_BYCOMMAND | (hasCopyTarget ? MF_ENABLED : MF_GRAYED));
             EnableMenuItem(menu, IDM_MARK_DELETE, MF_BYCOMMAND | ((hasDoc && m_selectedMarkId.has_value()) ? MF_ENABLED : MF_GRAYED));
             EnableMenuItem(menu, IDM_MARK_CLEAR_ALL, MF_BYCOMMAND | ((hasDoc && !m_annotations.Marks().empty()) ? MF_ENABLED : MF_GRAYED));
 
@@ -843,6 +848,12 @@ void AppWindow::HandleCommand(WORD commandId) {
         break;
     case IDM_MARK_COPY_IMAGE:
         CopySelectedRegionToClipboard();
+        break;
+    case IDM_MARK_COPY_TEXT:
+        CopySelectedTextViaOcr();
+        break;
+    case IDM_MARK_SNAP_WORDS:
+        SnapSelectionToWordsViaOcr();
         break;
     case IDM_MARK_DELETE:
         if (m_selectedMarkId && m_annotations.RemoveMark(*m_selectedMarkId)) {
@@ -1207,7 +1218,9 @@ void AppWindow::ShowSelectionContextMenu(int screenX, int screenY) {
         AppendMenuW(popup.get(), MF_STRING, IDM_MARK_UNDERLINE, L"Underline");
         AppendMenuW(popup.get(), MF_STRING, IDM_MARK_BOX, L"Box Outline");
         AppendMenuW(popup.get(), MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(popup.get(), MF_STRING, IDM_MARK_COPY_TEXT, L"Copy Text (OCR)\tCtrl+Shift+C");
         AppendMenuW(popup.get(), MF_STRING, IDM_MARK_COPY_IMAGE, L"Copy Image\tCtrl+C");
+        AppendMenuW(popup.get(), MF_STRING, IDM_MARK_SNAP_WORDS, L"Snap Selection to Words (OCR)");
         AppendMenuW(popup.get(), MF_STRING, IDM_MARK_CLEAR_SELECTION, L"Clear Selection");
     } else if (hasMark) {
         UniqueMenu colorMenu(CreatePopupMenu());
@@ -1224,6 +1237,7 @@ void AppWindow::ShowSelectionContextMenu(int screenX, int screenY) {
 
         AppendMenuW(popup.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(colorMenu.release()), L"Change Color");
         AppendMenuW(popup.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(styleMenu.release()), L"Change Style");
+        AppendMenuW(popup.get(), MF_STRING, IDM_MARK_COPY_TEXT, L"Copy Text (OCR)\tCtrl+Shift+C");
         AppendMenuW(popup.get(), MF_STRING, IDM_MARK_COPY_IMAGE, L"Copy Image\tCtrl+C");
         AppendMenuW(popup.get(), MF_SEPARATOR, 0, nullptr);
         AppendMenuW(popup.get(), MF_STRING, IDM_MARK_DELETE, L"Delete Mark\tDel");
@@ -1341,6 +1355,129 @@ void AppWindow::CopySelectedRegionToClipboard() {
         // Clipboard now owns the HGLOBAL.
         mem.h = nullptr;
     }
+}
+
+void AppWindow::CopySelectedTextViaOcr() {
+    if (!m_document.IsOpen()) {
+        return;
+    }
+
+    uint32_t pageIdx = 0;
+    NormalizedRect region{};
+    const auto sel = m_renderer.GetActiveSelection();
+    if (sel.hasSelection) {
+        pageIdx = sel.pageIndex;
+        region = sel.rect;
+    } else if (m_selectedMarkId) {
+        const PageMark* mark = m_annotations.FindMark(*m_selectedMarkId);
+        if (!mark) {
+            return;
+        }
+        pageIdx = mark->pageIndex;
+        region = mark->rect;
+    } else {
+        return;
+    }
+
+    const float renderScale = std::max(2.0f, (static_cast<float>(m_dpi) / 96.0f) * m_renderer.EffectiveZoom());
+    RegionContextPayload payload;
+    if (FAILED(m_renderer.CaptureRegionPayload(m_document, pageIdx, region, renderScale, false, payload))) {
+        return;
+    }
+
+    const OcrResultData ocr = m_ocrService.RecognizeBgraBuffer(payload.widthPx, payload.heightPx, payload.bgraPixels);
+    if (!ocr.ok || ocr.text.empty()) {
+        if (m_statusHwnd) {
+            SendMessageW(m_statusHwnd, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(L"No text recognized in selected region"));
+        }
+        return;
+    }
+
+    const size_t bytes = (ocr.text.size() + 1) * sizeof(wchar_t);
+    struct GlobalMemGuard {
+        HGLOBAL h = nullptr;
+        explicit GlobalMemGuard(HGLOBAL ptr) noexcept : h(ptr) {}
+        ~GlobalMemGuard() {
+            if (h) GlobalFree(h);
+        }
+        GlobalMemGuard(const GlobalMemGuard&) = delete;
+        GlobalMemGuard& operator=(const GlobalMemGuard&) = delete;
+    };
+    GlobalMemGuard mem(GlobalAlloc(GMEM_MOVEABLE, bytes));
+    if (!mem.h) {
+        return;
+    }
+    void* raw = GlobalLock(mem.h);
+    if (!raw) {
+        return;
+    }
+    std::memcpy(raw, ocr.text.c_str(), bytes);
+    GlobalUnlock(mem.h);
+
+    if (OpenClipboard(m_frameHwnd)) {
+        struct ClipboardGuard {
+            ~ClipboardGuard() { CloseClipboard(); }
+        } clipGuard;
+        EmptyClipboard();
+        if (SetClipboardData(CF_UNICODETEXT, mem.h)) {
+            mem.h = nullptr;
+        }
+    }
+
+    if (!sel.hasSelection && m_selectedMarkId) {
+        const PageMark* mark = m_annotations.FindMark(*m_selectedMarkId);
+        if (mark && mark->note.empty()) {
+            m_annotations.UpdateMarkNote(*m_selectedMarkId, ocr.text);
+            SaveAnnotationsForCurrentDocument();
+        }
+    }
+
+    if (m_statusHwnd) {
+        SendMessageW(m_statusHwnd, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(L"Copied OCR text to clipboard"));
+    }
+}
+
+void AppWindow::SnapSelectionToWordsViaOcr() {
+    if (!m_document.IsOpen()) {
+        return;
+    }
+    const auto sel = m_renderer.GetActiveSelection();
+    if (!sel.hasSelection) {
+        return;
+    }
+
+    const float renderScale = std::max(2.0f, (static_cast<float>(m_dpi) / 96.0f) * m_renderer.EffectiveZoom());
+    RegionContextPayload payload;
+    if (FAILED(m_renderer.CaptureRegionPayload(m_document, sel.pageIndex, sel.rect, renderScale, false, payload))) {
+        return;
+    }
+
+    const OcrResultData ocr = m_ocrService.RecognizeBgraBuffer(payload.widthPx, payload.heightPx, payload.bgraPixels);
+    if (!ocr.ok || ocr.words.empty()) {
+        return;
+    }
+
+    float minX = 1.0f;
+    float minY = 1.0f;
+    float maxX = 0.0f;
+    float maxY = 0.0f;
+    for (const auto& w : ocr.words) {
+        minX = std::min(minX, w.rect.left);
+        minY = std::min(minY, w.rect.top);
+        maxX = std::max(maxX, w.rect.right);
+        maxY = std::max(maxY, w.rect.bottom);
+    }
+
+    const float regW = sel.rect.Width();
+    const float regH = sel.rect.Height();
+    const NormalizedRect snapped{
+        sel.rect.left + minX * regW,
+        sel.rect.top + minY * regH,
+        sel.rect.left + maxX * regW,
+        sel.rect.top + maxY * regH
+    };
+    m_renderer.SetActiveSelection(ActiveSelection{ true, sel.pageIndex, snapped });
+    InvalidateViewport();
 }
 
 LRESULT CALLBACK AppWindow::FrameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
