@@ -1,0 +1,12 @@
+build/
+out/
+.vs/
+CMakeUserPresets.json
+*.user
+*.suo
+*.sln
+*.vcxproj*
+*.opensdf
+*.sdf
+*.cache
+*.log

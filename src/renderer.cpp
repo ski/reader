@@ -1,0 +1,920 @@
+#include "renderer.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include <winrt/Windows.Foundation.h>
+
+namespace reader {
+
+namespace {
+
+constexpr float kPageGapDip = 16.0f;
+constexpr float kViewportMarginDip = 20.0f;
+constexpr float kShadowOffsetDip = 3.0f;
+constexpr float kZoomStepFactor = 1.15f;
+constexpr uint32_t kMaxBitmapEdgeCap = 4096u;
+
+D2D1_COLOR_F CanvasColor(bool darkTheme) noexcept {
+    if (darkTheme) {
+        return D2D1::ColorF(0x202020);
+    }
+    return D2D1::ColorF(0xE8E8E8);
+}
+
+D2D1_COLOR_F EmptyTextColor(bool darkTheme) noexcept {
+    if (darkTheme) {
+        return D2D1::ColorF(0xBDBDBD);
+    }
+    return D2D1::ColorF(0x4A4A4A);
+}
+
+D2D1_COLOR_F BorderColor(bool darkTheme) noexcept {
+    if (darkTheme) {
+        return D2D1::ColorF(0x3A3A3A);
+    }
+    return D2D1::ColorF(0xC0C0C0);
+}
+
+D2D1_COLOR_F ShadowColor(bool darkTheme) noexcept {
+    if (darkTheme) {
+        return D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.45f);
+    }
+    return D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.16f);
+}
+
+} // namespace
+
+Renderer::~Renderer() {
+    Shutdown();
+}
+
+HRESULT Renderer::InitializeForWindow(HWND viewportHwnd, uint32_t widthPx, uint32_t heightPx, uint32_t dpi) {
+    Shutdown();
+    if (!viewportHwnd) {
+        return E_INVALIDARG;
+    }
+
+    m_hwnd = viewportHwnd;
+    m_headless = false;
+    m_viewportWidthPx = std::max(1u, widthPx);
+    m_viewportHeightPx = std::max(1u, heightPx);
+    m_dpi = std::max(96u, dpi);
+
+    HRESULT hr = CreateDeviceResources();
+    if (FAILED(hr)) {
+        Shutdown();
+        return hr;
+    }
+
+    hr = CreateSwapChainAndTarget(m_viewportWidthPx, m_viewportHeightPx);
+    if (FAILED(hr)) {
+        Shutdown();
+        return hr;
+    }
+
+    UpdateLayout();
+    return S_OK;
+}
+
+HRESULT Renderer::InitializeHeadless() {
+    Shutdown();
+    m_hwnd = nullptr;
+    m_headless = true;
+    m_viewportWidthPx = 1;
+    m_viewportHeightPx = 1;
+    m_dpi = 96;
+
+    HRESULT hr = CreateDeviceResources();
+    if (FAILED(hr)) {
+        Shutdown();
+        return hr;
+    }
+    return S_OK;
+}
+
+void Renderer::Shutdown() noexcept {
+    ClearCache();
+    m_pdfRenderer.Reset();
+    ReleaseDeviceResources();
+    m_hwnd = nullptr;
+    m_headless = false;
+}
+
+HRESULT Renderer::CreateDeviceResources() {
+    D2D1_FACTORY_OPTIONS factoryOpts{};
+#ifdef _DEBUG
+    factoryOpts.debugLevel = D2D1_DEBUG_LEVEL_INFORMATION;
+#endif
+
+    HRESULT hr = D2D1CreateFactory(
+        D2D1_FACTORY_TYPE_MULTI_THREADED,
+        __uuidof(ID2D1Factory1),
+        &factoryOpts,
+        m_d2dFactory.put_void());
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    hr = DWriteCreateFactory(
+        DWRITE_FACTORY_TYPE_SHARED,
+        __uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown**>(m_dwriteFactory.put()));
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    UINT creationFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+#ifdef _DEBUG
+    creationFlags |= D3D11_CREATE_DEVICE_DEBUG;
+#endif
+
+    static constexpr D3D_FEATURE_LEVEL featureLevels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0
+    };
+
+    auto tryCreateD3D = [&](D3D_DRIVER_TYPE driverType, UINT flags) -> HRESULT {
+        return D3D11CreateDevice(
+            nullptr,
+            driverType,
+            nullptr,
+            flags,
+            featureLevels,
+            static_cast<UINT>(std::size(featureLevels)),
+            D3D11_SDK_VERSION,
+            m_d3dDevice.put(),
+            nullptr,
+            m_d3dContext.put());
+    };
+
+    hr = tryCreateD3D(D3D_DRIVER_TYPE_HARDWARE, creationFlags);
+#ifdef _DEBUG
+    if (FAILED(hr)) {
+        // Retry without debug layer if SDK debug layer is not installed.
+        creationFlags &= ~D3D11_CREATE_DEVICE_DEBUG;
+        hr = tryCreateD3D(D3D_DRIVER_TYPE_HARDWARE, creationFlags);
+    }
+#endif
+    if (FAILED(hr)) {
+        hr = tryCreateD3D(D3D_DRIVER_TYPE_WARP, creationFlags);
+    }
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    m_dxgiDevice = m_d3dDevice.try_as<IDXGIDevice>();
+    if (!m_dxgiDevice) {
+        return E_NOINTERFACE;
+    }
+
+    hr = m_d2dFactory->CreateDevice(m_dxgiDevice.get(), m_d2dDevice.put());
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    hr = m_d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, m_d2dContext.put());
+    if (FAILED(hr)) {
+        return hr;
+    }
+    m_d2dContext->SetDpi(96.0f, 96.0f);
+
+    hr = m_d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, m_pageContext.put());
+    if (FAILED(hr)) {
+        return hr;
+    }
+    m_pageContext->SetDpi(96.0f, 96.0f);
+
+    hr = m_pdfRenderer.Initialize(m_dxgiDevice.get());
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    return CreateBrushesAndTextFormat();
+}
+
+HRESULT Renderer::CreateBrushesAndTextFormat() {
+    if (!m_d2dContext || !m_dwriteFactory) {
+        return E_UNEXPECTED;
+    }
+
+    m_shadowBrush = nullptr;
+    m_borderBrush = nullptr;
+    m_placeholderBrush = nullptr;
+    m_emptyTextBrush = nullptr;
+    m_emptyTextFormat = nullptr;
+
+    HRESULT hr = m_d2dContext->CreateSolidColorBrush(ShadowColor(m_darkTheme), m_shadowBrush.put());
+    if (FAILED(hr)) return hr;
+
+    hr = m_d2dContext->CreateSolidColorBrush(BorderColor(m_darkTheme), m_borderBrush.put());
+    if (FAILED(hr)) return hr;
+
+    hr = m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), m_placeholderBrush.put());
+    if (FAILED(hr)) return hr;
+
+    hr = m_d2dContext->CreateSolidColorBrush(EmptyTextColor(m_darkTheme), m_emptyTextBrush.put());
+    if (FAILED(hr)) return hr;
+
+    hr = m_dwriteFactory->CreateTextFormat(
+        L"Segoe UI",
+        nullptr,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        16.0f,
+        L"",
+        m_emptyTextFormat.put());
+    if (FAILED(hr)) return hr;
+
+    m_emptyTextFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    m_emptyTextFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    return S_OK;
+}
+
+HRESULT Renderer::CreateSwapChainAndTarget(uint32_t widthPx, uint32_t heightPx) {
+    if (!m_dxgiDevice || !m_hwnd) {
+        return E_UNEXPECTED;
+    }
+
+    winrt::com_ptr<IDXGIAdapter> adapter;
+    HRESULT hr = m_dxgiDevice->GetAdapter(adapter.put());
+    if (FAILED(hr)) return hr;
+
+    winrt::com_ptr<IDXGIFactory2> dxgiFactory;
+    hr = adapter->GetParent(__uuidof(IDXGIFactory2), dxgiFactory.put_void());
+    if (FAILED(hr)) return hr;
+
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    desc.Width = widthPx;
+    desc.Height = heightPx;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.Stereo = FALSE;
+    desc.SampleDesc.Count = 1;
+    desc.SampleDesc.Quality = 0;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.Scaling = DXGI_SCALING_NONE;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    desc.Flags = 0;
+
+    m_swapChain = nullptr;
+    hr = dxgiFactory->CreateSwapChainForHwnd(
+        m_d3dDevice.get(),
+        m_hwnd,
+        &desc,
+        nullptr,
+        nullptr,
+        m_swapChain.put());
+    if (FAILED(hr)) {
+        // Fallback to DXGI_SCALING_STRETCH if DXGI_SCALING_NONE is unsupported
+        desc.Scaling = DXGI_SCALING_STRETCH;
+        hr = dxgiFactory->CreateSwapChainForHwnd(
+            m_d3dDevice.get(),
+            m_hwnd,
+            &desc,
+            nullptr,
+            nullptr,
+            m_swapChain.put());
+        if (FAILED(hr)) return hr;
+    }
+
+    dxgiFactory->MakeWindowAssociation(m_hwnd, DXGI_MWA_NO_ALT_ENTER);
+    return CreateTargetBitmapForSwapChain();
+}
+
+HRESULT Renderer::CreateTargetBitmapForSwapChain() {
+    if (!m_swapChain || !m_d2dContext) {
+        return E_UNEXPECTED;
+    }
+
+    winrt::com_ptr<IDXGISurface> backBuffer;
+    HRESULT hr = m_swapChain->GetBuffer(0, __uuidof(IDXGISurface), backBuffer.put_void());
+    if (FAILED(hr)) return hr;
+
+    const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+        96.0f,
+        96.0f);
+
+    m_targetBitmap = nullptr;
+    hr = m_d2dContext->CreateBitmapFromDxgiSurface(backBuffer.get(), &props, m_targetBitmap.put());
+    if (FAILED(hr)) return hr;
+
+    m_d2dContext->SetTarget(m_targetBitmap.get());
+    m_d2dContext->SetDpi(96.0f, 96.0f);
+    return S_OK;
+}
+
+void Renderer::ReleaseDeviceResources() noexcept {
+    if (m_d2dContext) {
+        m_d2dContext->SetTarget(nullptr);
+    }
+    if (m_pageContext) {
+        m_pageContext->SetTarget(nullptr);
+    }
+
+    m_emptyTextFormat = nullptr;
+    m_emptyTextBrush = nullptr;
+    m_placeholderBrush = nullptr;
+    m_borderBrush = nullptr;
+    m_shadowBrush = nullptr;
+    m_targetBitmap = nullptr;
+    m_swapChain = nullptr;
+    m_pageContext = nullptr;
+    m_d2dContext = nullptr;
+    m_d2dDevice = nullptr;
+    m_dxgiDevice = nullptr;
+    m_d3dContext = nullptr;
+    m_d3dDevice = nullptr;
+    m_dwriteFactory = nullptr;
+    m_d2dFactory = nullptr;
+}
+
+HRESULT Renderer::RecreateDeviceAndSwapChain() {
+    ClearCache();
+    m_pdfRenderer.Reset();
+    ReleaseDeviceResources();
+
+    HRESULT hr = CreateDeviceResources();
+    if (FAILED(hr)) {
+        return hr;
+    }
+    if (!m_headless && m_hwnd) {
+        hr = CreateSwapChainAndTarget(m_viewportWidthPx, m_viewportHeightPx);
+        if (FAILED(hr)) {
+            return hr;
+        }
+    }
+    return S_OK;
+}
+
+HRESULT Renderer::Resize(uint32_t widthPx, uint32_t heightPx) {
+    const uint32_t newW = std::max(1u, widthPx);
+    const uint32_t newH = std::max(1u, heightPx);
+    if (newW == m_viewportWidthPx && newH == m_viewportHeightPx) {
+        return S_OK;
+    }
+
+    m_viewportWidthPx = newW;
+    m_viewportHeightPx = newH;
+
+    if (m_swapChain && m_d2dContext) {
+        m_d2dContext->SetTarget(nullptr);
+        m_targetBitmap = nullptr;
+
+        HRESULT hr = m_swapChain->ResizeBuffers(
+            0,
+            m_viewportWidthPx,
+            m_viewportHeightPx,
+            DXGI_FORMAT_UNKNOWN,
+            0);
+        if (IsDeviceLostError(hr)) {
+            hr = RecreateDeviceAndSwapChain();
+            if (FAILED(hr)) return hr;
+        } else if (FAILED(hr)) {
+            return hr;
+        } else {
+            hr = CreateTargetBitmapForSwapChain();
+            if (FAILED(hr)) return hr;
+        }
+    }
+
+    UpdateLayout();
+    return S_OK;
+}
+
+void Renderer::SetDpi(uint32_t dpi) {
+    const uint32_t clampedDpi = std::max(96u, dpi);
+    if (clampedDpi == m_dpi) {
+        return;
+    }
+    m_dpi = clampedDpi;
+    UpdateLayout();
+    PurgeStaleResolutionEntries();
+}
+
+void Renderer::SetDarkTheme(bool dark) {
+    if (m_darkTheme == dark) {
+        return;
+    }
+    m_darkTheme = dark;
+    if (m_shadowBrush) m_shadowBrush->SetColor(ShadowColor(m_darkTheme));
+    if (m_borderBrush) m_borderBrush->SetColor(BorderColor(m_darkTheme));
+    if (m_emptyTextBrush) m_emptyTextBrush->SetColor(EmptyTextColor(m_darkTheme));
+}
+
+void Renderer::SetDocument(const PdfDocumentWrapper* document) {
+    ClearCache();
+    m_document = document;
+    m_scrollX = 0.0f;
+    m_scrollY = 0.0f;
+    UpdateLayout();
+}
+
+void Renderer::ClearDocument() {
+    ClearCache();
+    m_document = nullptr;
+    m_pageRects.clear();
+    m_contentWidthPx = 0.0f;
+    m_contentHeightPx = 0.0f;
+    m_scrollX = 0.0f;
+    m_scrollY = 0.0f;
+}
+
+void Renderer::SetZoomMode(ZoomMode mode) {
+    m_zoomMode = mode;
+    UpdateLayout();
+    PurgeStaleResolutionEntries();
+}
+
+void Renderer::SetCustomZoom(float zoom) {
+    m_zoomMode = ZoomMode::Custom;
+    m_customZoom = std::clamp(zoom, kMinZoom, kMaxZoom);
+    UpdateLayout();
+    PurgeStaleResolutionEntries();
+}
+
+void Renderer::ZoomAtViewportPoint(float newZoom, float cursorXPx, float cursorYPx) {
+    const float oldZoom = EffectiveZoom();
+    const float clampedZoom = std::clamp(newZoom, kMinZoom, kMaxZoom);
+    if (std::abs(clampedZoom - oldZoom) < 0.0001f && m_zoomMode == ZoomMode::Custom) {
+        return;
+    }
+
+    const float docX = (m_scrollX + cursorXPx) / std::max(oldZoom, 0.01f);
+    const float docY = (m_scrollY + cursorYPx) / std::max(oldZoom, 0.01f);
+
+    m_zoomMode = ZoomMode::Custom;
+    m_customZoom = clampedZoom;
+    UpdateLayout();
+
+    m_scrollX = docX * clampedZoom - cursorXPx;
+    m_scrollY = docY * clampedZoom - cursorYPx;
+    ClampScroll();
+    PurgeStaleResolutionEntries();
+}
+
+void Renderer::ZoomIn() {
+    const float target = EffectiveZoom() * kZoomStepFactor;
+    ZoomAtViewportPoint(
+        target,
+        static_cast<float>(m_viewportWidthPx) * 0.5f,
+        static_cast<float>(m_viewportHeightPx) * 0.5f);
+}
+
+void Renderer::ZoomOut() {
+    const float target = EffectiveZoom() / kZoomStepFactor;
+    ZoomAtViewportPoint(
+        target,
+        static_cast<float>(m_viewportWidthPx) * 0.5f,
+        static_cast<float>(m_viewportHeightPx) * 0.5f);
+}
+
+void Renderer::ResetZoom() {
+    ZoomAtViewportPoint(
+        1.0f,
+        static_cast<float>(m_viewportWidthPx) * 0.5f,
+        static_cast<float>(m_viewportHeightPx) * 0.5f);
+}
+
+float Renderer::ComputeFitZoom(ZoomMode mode) const noexcept {
+    if (!m_document || !m_document->IsOpen() || m_document->PageCount() == 0) {
+        return 1.0f;
+    }
+
+    const float scale = DpiScale();
+    const float marginPx = kViewportMarginDip * scale;
+    const float availW = std::max(32.0f, static_cast<float>(m_viewportWidthPx) - 2.0f * marginPx);
+    const float availH = std::max(32.0f, static_cast<float>(m_viewportHeightPx) - 2.0f * marginPx);
+
+    if (mode == ZoomMode::FitWidth) {
+        float maxPageW = 1.0f;
+        for (const auto& p : m_document->Pages()) {
+            maxPageW = std::max(maxPageW, p.widthDip);
+        }
+        return std::clamp(availW / (maxPageW * scale), kMinZoom, kMaxZoom);
+    }
+
+    if (mode == ZoomMode::FitPage) {
+        const uint32_t idx = std::min(CurrentPageIndex(), m_document->PageCount() - 1);
+        const PageInfo info = m_document->GetPageInfo(idx);
+        const float zw = availW / (std::max(1.0f, info.widthDip) * scale);
+        const float zh = availH / (std::max(1.0f, info.heightDip) * scale);
+        return std::clamp(std::min(zw, zh), kMinZoom, kMaxZoom);
+    }
+
+    return m_customZoom;
+}
+
+float Renderer::EffectiveZoom() const noexcept {
+    if (m_zoomMode == ZoomMode::Custom) {
+        return m_customZoom;
+    }
+    return ComputeFitZoom(m_zoomMode);
+}
+
+void Renderer::UpdateLayout() {
+    m_pageRects.clear();
+    m_contentWidthPx = 0.0f;
+    m_contentHeightPx = 0.0f;
+
+    if (!m_document || !m_document->IsOpen() || m_document->PageCount() == 0) {
+        m_scrollX = 0.0f;
+        m_scrollY = 0.0f;
+        return;
+    }
+
+    const float scale = DpiScale();
+    const float zoom = EffectiveZoom();
+    const float totalScale = scale * zoom;
+    const float gapPx = std::round(kPageGapDip * scale);
+    const float marginPx = std::round(kViewportMarginDip * scale);
+
+    float maxPageWidthPx = 0.0f;
+    for (const auto& page : m_document->Pages()) {
+        maxPageWidthPx = std::max(maxPageWidthPx, std::round(page.widthDip * totalScale));
+    }
+
+    m_contentWidthPx = std::max(static_cast<float>(m_viewportWidthPx), maxPageWidthPx + 2.0f * marginPx);
+
+    float y = marginPx;
+    const auto& pages = m_document->Pages();
+    m_pageRects.reserve(pages.size());
+
+    for (size_t i = 0; i < pages.size(); ++i) {
+        const float w = std::max(1.0f, std::round(pages[i].widthDip * totalScale));
+        const float h = std::max(1.0f, std::round(pages[i].heightDip * totalScale));
+        const float x = std::round((m_contentWidthPx - w) * 0.5f);
+        m_pageRects.push_back(PageLayoutRect{ x, y, w, h });
+        y += h;
+        if (i + 1 < pages.size()) {
+            y += gapPx;
+        }
+    }
+
+    m_contentHeightPx = y + marginPx;
+    ClampScroll();
+}
+
+void Renderer::ClampScroll() noexcept {
+    const float maxScrollX = std::max(0.0f, m_contentWidthPx - static_cast<float>(m_viewportWidthPx));
+    const float maxScrollY = std::max(0.0f, m_contentHeightPx - static_cast<float>(m_viewportHeightPx));
+    m_scrollX = std::clamp(m_scrollX, 0.0f, maxScrollX);
+    m_scrollY = std::clamp(m_scrollY, 0.0f, maxScrollY);
+}
+
+void Renderer::ScrollBy(float dxPx, float dyPx) {
+    m_scrollX += dxPx;
+    m_scrollY += dyPx;
+    ClampScroll();
+}
+
+void Renderer::SetScrollPosition(float xPx, float yPx) {
+    m_scrollX = xPx;
+    m_scrollY = yPx;
+    ClampScroll();
+}
+
+void Renderer::ScrollToPage(uint32_t pageIndex) {
+    if (m_pageRects.empty()) {
+        return;
+    }
+    const uint32_t clamped = std::min(pageIndex, static_cast<uint32_t>(m_pageRects.size() - 1));
+    const float marginPx = std::round(kViewportMarginDip * DpiScale());
+    m_scrollY = std::max(0.0f, m_pageRects[clamped].y - marginPx * 0.5f);
+    ClampScroll();
+}
+
+uint32_t Renderer::CurrentPageIndex() const noexcept {
+    if (m_pageRects.empty()) {
+        return 0;
+    }
+    const float viewCenterY = m_scrollY + static_cast<float>(m_viewportHeightPx) * 0.5f;
+    uint32_t bestIdx = 0;
+    float bestDist = 1e30f;
+
+    for (uint32_t i = 0; i < static_cast<uint32_t>(m_pageRects.size()); ++i) {
+        const auto& r = m_pageRects[i];
+        if (viewCenterY >= r.y && viewCenterY <= r.y + r.height) {
+            return i;
+        }
+        const float center = r.y + r.height * 0.5f;
+        const float dist = std::abs(viewCenterY - center);
+        if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = i;
+        }
+    }
+    return bestIdx;
+}
+
+ScrollMetrics Renderer::GetScrollMetrics() const noexcept {
+    return ScrollMetrics{
+        m_contentWidthPx,
+        m_contentHeightPx,
+        static_cast<float>(m_viewportWidthPx),
+        static_cast<float>(m_viewportHeightPx),
+        m_scrollX,
+        m_scrollY
+    };
+}
+
+void Renderer::ClearCache() noexcept {
+    m_cacheMap.clear();
+    m_cacheList.clear();
+    m_cacheMemoryBytes = 0;
+}
+
+void Renderer::PurgeStaleResolutionEntries() noexcept {
+    if (m_pageRects.empty()) {
+        ClearCache();
+        return;
+    }
+    for (auto it = m_cacheList.begin(); it != m_cacheList.end();) {
+        const uint32_t idx = it->key.pageIndex;
+        bool keep = false;
+        if (idx < m_pageRects.size()) {
+            const uint32_t expectedW = static_cast<uint32_t>(m_pageRects[idx].width);
+            const uint32_t expectedH = static_cast<uint32_t>(m_pageRects[idx].height);
+            const uint32_t maxEdge = std::min<uint32_t>(
+                m_d2dContext ? m_d2dContext->GetMaximumBitmapSize() : kMaxBitmapEdgeCap,
+                kMaxBitmapEdgeCap);
+            uint32_t cappedW = expectedW;
+            uint32_t cappedH = expectedH;
+            if (cappedW > maxEdge || cappedH > maxEdge) {
+                const float ratio = static_cast<float>(maxEdge) / static_cast<float>(std::max(cappedW, cappedH));
+                cappedW = std::max(1u, static_cast<uint32_t>(std::round(cappedW * ratio)));
+                cappedH = std::max(1u, static_cast<uint32_t>(std::round(cappedH * ratio)));
+            }
+            keep = (it->key.widthPx == cappedW && it->key.heightPx == cappedH);
+        }
+        if (!keep) {
+            m_cacheMemoryBytes -= it->byteSize;
+            m_cacheMap.erase(it->key);
+            it = m_cacheList.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void Renderer::EvictCacheIfNeeded(size_t incomingBytes) {
+    while (!m_cacheList.empty() &&
+           (m_cacheList.size() >= kMaxCacheEntries ||
+            m_cacheMemoryBytes + incomingBytes > kMaxCacheMemoryBytes)) {
+        const auto& lru = m_cacheList.back();
+        m_cacheMemoryBytes -= lru.byteSize;
+        m_cacheMap.erase(lru.key);
+        m_cacheList.pop_back();
+    }
+}
+
+winrt::com_ptr<ID2D1Bitmap1> Renderer::GetOrRenderPageBitmap(
+    const PdfDocumentWrapper& doc,
+    uint32_t pageIndex,
+    uint32_t targetWidthPx,
+    uint32_t targetHeightPx,
+    HRESULT& outHr) {
+    outHr = S_OK;
+    if (!m_d2dContext || !m_pageContext || !m_pdfRenderer.IsInitialized()) {
+        outHr = E_UNEXPECTED;
+        return nullptr;
+    }
+
+    const uint32_t maxEdge = std::min<uint32_t>(m_d2dContext->GetMaximumBitmapSize(), kMaxBitmapEdgeCap);
+    uint32_t bmpW = std::max(1u, targetWidthPx);
+    uint32_t bmpH = std::max(1u, targetHeightPx);
+    if (bmpW > maxEdge || bmpH > maxEdge) {
+        const float ratio = static_cast<float>(maxEdge) / static_cast<float>(std::max(bmpW, bmpH));
+        bmpW = std::max(1u, static_cast<uint32_t>(std::round(bmpW * ratio)));
+        bmpH = std::max(1u, static_cast<uint32_t>(std::round(bmpH * ratio)));
+    }
+
+    const CacheKey key{ pageIndex, bmpW, bmpH };
+    if (auto found = m_cacheMap.find(key); found != m_cacheMap.end()) {
+        m_cacheList.splice(m_cacheList.begin(), m_cacheList, found->second);
+        return found->second->bitmap;
+    }
+
+    const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f,
+        96.0f);
+
+    winrt::com_ptr<ID2D1Bitmap1> pageBitmap;
+    outHr = m_pageContext->CreateBitmap(D2D1::SizeU(bmpW, bmpH), nullptr, 0, &props, pageBitmap.put());
+    if (FAILED(outHr)) {
+        return nullptr;
+    }
+
+    auto page = doc.GetPage(pageIndex);
+    if (!page) {
+        outHr = E_FAIL;
+        return nullptr;
+    }
+
+    m_pageContext->SetTarget(pageBitmap.get());
+    m_pageContext->SetDpi(96.0f, 96.0f);
+    m_pageContext->BeginDraw();
+    m_pageContext->SetTransform(D2D1::Matrix3x2F::Identity());
+    m_pageContext->Clear(D2D1::ColorF(D2D1::ColorF::White));
+
+    const HRESULT renderHr = m_pdfRenderer.RenderPageToDeviceContext(page, m_pageContext.get(), bmpW, bmpH);
+    const HRESULT endHr = m_pageContext->EndDraw();
+    m_pageContext->SetTarget(nullptr);
+    page.Close();
+
+    if (FAILED(renderHr)) {
+        outHr = renderHr;
+        return nullptr;
+    }
+    if (FAILED(endHr)) {
+        outHr = endHr;
+        return nullptr;
+    }
+
+    const size_t byteSize = static_cast<size_t>(bmpW) * static_cast<size_t>(bmpH) * 4ull;
+    EvictCacheIfNeeded(byteSize);
+
+    m_cacheList.push_front(CacheEntry{ key, pageBitmap, byteSize });
+    m_cacheMap[key] = m_cacheList.begin();
+    m_cacheMemoryBytes += byteSize;
+
+    return pageBitmap;
+}
+
+HRESULT Renderer::Render() {
+    if (m_headless || !m_d2dContext || !m_swapChain) {
+        return S_OK;
+    }
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        m_d2dContext->BeginDraw();
+        m_d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+        m_d2dContext->Clear(CanvasColor(m_darkTheme));
+
+        if (!m_document || !m_document->IsOpen() || m_pageRects.empty()) {
+            if (m_emptyTextFormat && m_emptyTextBrush) {
+                const wchar_t* hint = L"Drop a PDF here or press Ctrl+O to open";
+                const D2D1_RECT_F rect = D2D1::RectF(
+                    24.0f,
+                    0.0f,
+                    std::max(24.0f, static_cast<float>(m_viewportWidthPx) - 24.0f),
+                    static_cast<float>(m_viewportHeightPx));
+                m_d2dContext->DrawTextW(
+                    hint,
+                    static_cast<UINT32>(wcslen(hint)),
+                    m_emptyTextFormat.get(),
+                    rect,
+                    m_emptyTextBrush.get());
+            }
+        } else {
+            const float viewTop = m_scrollY;
+            const float viewBottom = m_scrollY + static_cast<float>(m_viewportHeightPx);
+            const float shadowOffset = std::round(kShadowOffsetDip * DpiScale());
+
+            for (uint32_t i = 0; i < static_cast<uint32_t>(m_pageRects.size()); ++i) {
+                const auto& r = m_pageRects[i];
+                if (r.y + r.height < viewTop || r.y > viewBottom) {
+                    continue;
+                }
+
+                const float drawX = std::round(r.x - m_scrollX);
+                const float drawY = std::round(r.y - m_scrollY);
+                const float drawW = r.width;
+                const float drawH = r.height;
+
+                const D2D1_RECT_F shadowRect = D2D1::RectF(
+                    drawX + shadowOffset,
+                    drawY + shadowOffset,
+                    drawX + drawW + shadowOffset,
+                    drawY + drawH + shadowOffset);
+                if (m_shadowBrush) {
+                    m_d2dContext->FillRectangle(shadowRect, m_shadowBrush.get());
+                }
+
+                const D2D1_RECT_F pageRect = D2D1::RectF(drawX, drawY, drawX + drawW, drawY + drawH);
+
+                HRESULT pageHr = S_OK;
+                auto bmp = GetOrRenderPageBitmap(
+                    *m_document,
+                    i,
+                    static_cast<uint32_t>(drawW),
+                    static_cast<uint32_t>(drawH),
+                    pageHr);
+
+                if (bmp) {
+                    m_d2dContext->DrawBitmap(
+                        bmp.get(),
+                        pageRect,
+                        1.0f,
+                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                } else if (m_placeholderBrush) {
+                    m_d2dContext->FillRectangle(pageRect, m_placeholderBrush.get());
+                    if (IsDeviceLostError(pageHr)) {
+                        // Cancel current frame and recover device below
+                        (void)m_d2dContext->EndDraw();
+                        const HRESULT recHr = RecreateDeviceAndSwapChain();
+                        if (FAILED(recHr)) return recHr;
+                        continue;
+                    }
+                }
+
+                if (m_borderBrush) {
+                    m_d2dContext->DrawRectangle(pageRect, m_borderBrush.get(), 1.0f);
+                }
+            }
+        }
+
+        const HRESULT endHr = m_d2dContext->EndDraw();
+        if (IsDeviceLostError(endHr)) {
+            const HRESULT recHr = RecreateDeviceAndSwapChain();
+            if (FAILED(recHr)) return recHr;
+            continue;
+        }
+        if (FAILED(endHr)) {
+            return endHr;
+        }
+
+        const HRESULT presentHr = m_swapChain->Present(1, 0);
+        if (IsDeviceLostError(presentHr)) {
+            const HRESULT recHr = RecreateDeviceAndSwapChain();
+            if (FAILED(recHr)) return recHr;
+            continue;
+        }
+        return presentHr;
+    }
+
+    return DXGI_ERROR_DEVICE_REMOVED;
+}
+
+HRESULT Renderer::RenderPageToBgraBuffer(
+    const PdfDocumentWrapper& doc,
+    uint32_t pageIndex,
+    uint32_t widthPx,
+    uint32_t heightPx,
+    std::vector<uint8_t>& outBgra) {
+    if (!doc.IsOpen() || pageIndex >= doc.PageCount() || widthPx == 0 || heightPx == 0) {
+        return E_INVALIDARG;
+    }
+    if (!m_d2dContext) {
+        return E_UNEXPECTED;
+    }
+
+    HRESULT renderHr = S_OK;
+    auto gpuBitmap = GetOrRenderPageBitmap(doc, pageIndex, widthPx, heightPx, renderHr);
+    if (!gpuBitmap) {
+        return FAILED(renderHr) ? renderHr : E_FAIL;
+    }
+
+    const D2D1_SIZE_U bmpSize = gpuBitmap->GetPixelSize();
+    const D2D1_BITMAP_PROPERTIES1 stagingProps = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f,
+        96.0f);
+
+    winrt::com_ptr<ID2D1Bitmap1> stagingBitmap;
+    HRESULT hr = m_d2dContext->CreateBitmap(bmpSize, nullptr, 0, &stagingProps, stagingBitmap.put());
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    hr = stagingBitmap->CopyFromBitmap(nullptr, gpuBitmap.get(), nullptr);
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    D2D1_MAPPED_RECT mapped{};
+    hr = stagingBitmap->Map(D2D1_MAP_OPTIONS_READ, &mapped);
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    const size_t rowBytes = static_cast<size_t>(bmpSize.width) * 4ull;
+    outBgra.resize(rowBytes * static_cast<size_t>(bmpSize.height));
+
+    for (uint32_t y = 0; y < bmpSize.height; ++y) {
+        const uint8_t* srcRow = mapped.bits + static_cast<size_t>(y) * mapped.pitch;
+        uint8_t* dstRow = outBgra.data() + static_cast<size_t>(y) * rowBytes;
+        std::memcpy(dstRow, srcRow, rowBytes);
+    }
+
+    stagingBitmap->Unmap();
+    return S_OK;
+}
+
+bool Renderer::IsDeviceLostError(HRESULT hr) noexcept {
+    return hr == DXGI_ERROR_DEVICE_REMOVED ||
+           hr == DXGI_ERROR_DEVICE_RESET ||
+           hr == D2DERR_RECREATE_TARGET;
+}
+
+} // namespace reader

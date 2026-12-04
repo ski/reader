@@ -1,0 +1,83 @@
+#pragma once
+
+#include "pdf_document.h"
+#include "renderer.h"
+
+#include <memory>
+#include <string>
+
+#include <windows.h>
+
+namespace reader {
+
+struct UniqueMenuDeleter {
+    void operator()(HMENU menu) const noexcept {
+        if (menu) {
+            DestroyMenu(menu);
+        }
+    }
+};
+using UniqueMenu = std::unique_ptr<std::remove_pointer_t<HMENU>, UniqueMenuDeleter>;
+
+struct UniqueAccelDeleter {
+    void operator()(HACCEL accel) const noexcept {
+        if (accel) {
+            DestroyAcceleratorTable(accel);
+        }
+    }
+};
+using UniqueAccel = std::unique_ptr<std::remove_pointer_t<HACCEL>, UniqueAccelDeleter>;
+
+class AppWindow {
+public:
+    AppWindow() = default;
+    ~AppWindow() = default;
+
+    AppWindow(const AppWindow&) = delete;
+    AppWindow& operator=(const AppWindow&) = delete;
+
+    bool Create(HINSTANCE instance, int showCmd, const std::wstring& initialFilePath);
+    HACCEL AcceleratorTable() const noexcept { return m_accel.get(); }
+    HWND FrameHwnd() const noexcept { return m_frameHwnd; }
+
+private:
+    static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK ViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+    LRESULT HandleFrameMessage(UINT msg, WPARAM wParam, LPARAM lParam);
+    LRESULT HandleViewportMessage(UINT msg, WPARAM wParam, LPARAM lParam);
+
+    void CreateMenusAndAccelerators();
+    void LayoutChildren();
+    void UpdateThemeFromSystem();
+    void UpdateScrollBars();
+    void UpdateChrome();
+    void InvalidateViewport() noexcept;
+
+    bool OpenDocument(const std::wstring& filePath);
+    void CloseDocument();
+    void ShowOpenFileDialog();
+
+    void HandleCommand(WORD commandId);
+    void HandleKeyDown(WPARAM vk);
+    void HandleMouseWheel(WPARAM wParam, LPARAM lParam, bool horizontal);
+    void HandleScrollBar(int bar, WPARAM wParam);
+
+    HINSTANCE m_instance = nullptr;
+    HWND m_frameHwnd = nullptr;
+    HWND m_viewportHwnd = nullptr;
+    HWND m_statusHwnd = nullptr;
+
+    UniqueMenu m_menuBar;
+    UniqueAccel m_accel;
+
+    uint32_t m_dpi = 96;
+    int m_wheelAccumY = 0;
+    int m_wheelAccumX = 0;
+    bool m_updatingScrollBars = false;
+
+    PdfDocumentWrapper m_document;
+    Renderer m_renderer;
+};
+
+} // namespace reader

@@ -1,0 +1,888 @@
+#include "app_window.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cwchar>
+#include <vector>
+
+#include <commctrl.h>
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <shobjidl.h>
+#include <windowsx.h>
+
+#include <winrt/base.h>
+
+namespace reader {
+
+namespace {
+
+constexpr wchar_t kFrameClassName[] = L"NativePdfViewerFrame";
+constexpr wchar_t kViewportClassName[] = L"NativePdfViewerViewport";
+
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+
+enum CommandId : WORD {
+    IDM_FILE_OPEN = 1001,
+    IDM_FILE_CLOSE = 1002,
+    IDM_FILE_EXIT = 1003,
+
+    IDM_VIEW_ZOOM_IN = 2001,
+    IDM_VIEW_ZOOM_OUT = 2002,
+    IDM_VIEW_ZOOM_RESET = 2003,
+    IDM_VIEW_FIT_WIDTH = 2004,
+    IDM_VIEW_FIT_PAGE = 2005,
+
+    IDM_NAV_FIRST = 3001,
+    IDM_NAV_PREV = 3002,
+    IDM_NAV_NEXT = 3003,
+    IDM_NAV_LAST = 3004
+};
+
+struct CoTaskMemDeleter {
+    void operator()(void* p) const noexcept {
+        if (p) {
+            CoTaskMemFree(p);
+        }
+    }
+};
+template <typename T>
+using UniqueCoTaskMem = std::unique_ptr<T, CoTaskMemDeleter>;
+
+struct ScopedDropHandle {
+    explicit ScopedDropHandle(HDROP drop) noexcept : hDrop(drop) {}
+    ~ScopedDropHandle() {
+        if (hDrop) {
+            DragFinish(hDrop);
+        }
+    }
+    ScopedDropHandle(const ScopedDropHandle&) = delete;
+    ScopedDropHandle& operator=(const ScopedDropHandle&) = delete;
+    HDROP hDrop = nullptr;
+};
+
+bool QuerySystemDarkTheme() noexcept {
+    DWORD value = 1;
+    DWORD size = sizeof(value);
+    const LSTATUS status = RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"AppsUseLightTheme",
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &value,
+        &size);
+    if (status == ERROR_SUCCESS) {
+        return value == 0;
+    }
+    return false;
+}
+
+int ScaleDip(int dip, uint32_t dpi) noexcept {
+    return MulDiv(dip, static_cast<int>(dpi), 96);
+}
+
+} // namespace
+
+bool AppWindow::Create(HINSTANCE instance, int showCmd, const std::wstring& initialFilePath) {
+    m_instance = instance;
+
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_BAR_CLASSES;
+    InitCommonControlsEx(&icc);
+
+    WNDCLASSEXW frameWc{};
+    frameWc.cbSize = sizeof(frameWc);
+    frameWc.style = CS_HREDRAW | CS_VREDRAW;
+    frameWc.lpfnWndProc = FrameWndProc;
+    frameWc.hInstance = m_instance;
+    frameWc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    frameWc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    frameWc.hbrBackground = nullptr;
+    frameWc.lpszClassName = kFrameClassName;
+    if (!RegisterClassExW(&frameWc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return false;
+    }
+
+    WNDCLASSEXW viewWc{};
+    viewWc.cbSize = sizeof(viewWc);
+    viewWc.style = CS_DBLCLKS;
+    viewWc.lpfnWndProc = ViewportWndProc;
+    viewWc.hInstance = m_instance;
+    viewWc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    viewWc.hbrBackground = nullptr;
+    viewWc.lpszClassName = kViewportClassName;
+    if (!RegisterClassExW(&viewWc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return false;
+    }
+
+    CreateMenusAndAccelerators();
+
+    m_frameHwnd = CreateWindowExW(
+        WS_EX_APPWINDOW,
+        kFrameClassName,
+        L"PDF Viewer",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        1100,
+        820,
+        nullptr,
+        m_menuBar.get(),
+        m_instance,
+        this);
+    if (!m_frameHwnd) {
+        return false;
+    }
+    // Frame window now owns the menu bar once attached.
+    m_menuBar.release();
+
+    m_dpi = GetDpiForWindow(m_frameHwnd);
+    if (m_dpi == 0) {
+        m_dpi = 96;
+    }
+
+    // Resize initial window to DPI-aware size if still default
+    SetWindowPos(
+        m_frameHwnd,
+        nullptr,
+        0,
+        0,
+        ScaleDip(1060, m_dpi),
+        ScaleDip(780, m_dpi),
+        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+
+    m_statusHwnd = CreateWindowExW(
+        0,
+        STATUSCLASSNAMEW,
+        nullptr,
+        WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
+        0,
+        0,
+        0,
+        0,
+        m_frameHwnd,
+        nullptr,
+        m_instance,
+        nullptr);
+
+    m_viewportHwnd = CreateWindowExW(
+        0,
+        kViewportClassName,
+        nullptr,
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | WS_CLIPSIBLINGS,
+        0,
+        0,
+        100,
+        100,
+        m_frameHwnd,
+        nullptr,
+        m_instance,
+        this);
+    if (!m_viewportHwnd) {
+        return false;
+    }
+
+    LayoutChildren();
+
+    RECT viewRc{};
+    GetClientRect(m_viewportHwnd, &viewRc);
+    const uint32_t vw = static_cast<uint32_t>(std::max<LONG>(1, viewRc.right - viewRc.left));
+    const uint32_t vh = static_cast<uint32_t>(std::max<LONG>(1, viewRc.bottom - viewRc.top));
+
+    const HRESULT initHr = m_renderer.InitializeForWindow(m_viewportHwnd, vw, vh, m_dpi);
+    if (FAILED(initHr)) {
+        MessageBoxW(
+            m_frameHwnd,
+            L"Failed to initialize Direct3D/Direct2D rendering pipeline.",
+            L"PDF Viewer",
+            MB_OK | MB_ICONERROR);
+        return false;
+    }
+
+    DragAcceptFiles(m_frameHwnd, TRUE);
+    UpdateThemeFromSystem();
+    UpdateScrollBars();
+    UpdateChrome();
+
+    if (!initialFilePath.empty()) {
+        OpenDocument(initialFilePath);
+    }
+
+    ShowWindow(m_frameHwnd, showCmd);
+    UpdateWindow(m_frameHwnd);
+    SetFocus(m_viewportHwnd);
+    return true;
+}
+
+void AppWindow::CreateMenusAndAccelerators() {
+    UniqueMenu menuBar(CreateMenu());
+    UniqueMenu fileMenu(CreatePopupMenu());
+    UniqueMenu viewMenu(CreatePopupMenu());
+    UniqueMenu navMenu(CreatePopupMenu());
+
+    AppendMenuW(fileMenu.get(), MF_STRING, IDM_FILE_OPEN, L"&Open...\tCtrl+O");
+    AppendMenuW(fileMenu.get(), MF_STRING, IDM_FILE_CLOSE, L"&Close\tCtrl+W");
+    AppendMenuW(fileMenu.get(), MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(fileMenu.get(), MF_STRING, IDM_FILE_EXIT, L"E&xit");
+
+    AppendMenuW(viewMenu.get(), MF_STRING, IDM_VIEW_ZOOM_IN, L"Zoom &In\tCtrl++");
+    AppendMenuW(viewMenu.get(), MF_STRING, IDM_VIEW_ZOOM_OUT, L"Zoom &Out\tCtrl+-");
+    AppendMenuW(viewMenu.get(), MF_STRING, IDM_VIEW_ZOOM_RESET, L"&Actual Size (100%)\tCtrl+0");
+    AppendMenuW(viewMenu.get(), MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(viewMenu.get(), MF_STRING, IDM_VIEW_FIT_WIDTH, L"Fit to &Width\tCtrl+1");
+    AppendMenuW(viewMenu.get(), MF_STRING, IDM_VIEW_FIT_PAGE, L"Fit to &Page\tCtrl+2");
+
+    AppendMenuW(navMenu.get(), MF_STRING, IDM_NAV_FIRST, L"&First Page\tHome");
+    AppendMenuW(navMenu.get(), MF_STRING, IDM_NAV_PREV, L"&Previous Page\tPage Up");
+    AppendMenuW(navMenu.get(), MF_STRING, IDM_NAV_NEXT, L"&Next Page\tPage Down");
+    AppendMenuW(navMenu.get(), MF_STRING, IDM_NAV_LAST, L"&Last Page\tEnd");
+
+    AppendMenuW(menuBar.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(fileMenu.release()), L"&File");
+    AppendMenuW(menuBar.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(viewMenu.release()), L"&View");
+    AppendMenuW(menuBar.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(navMenu.release()), L"&Navigate");
+
+    m_menuBar = std::move(menuBar);
+
+    static constexpr ACCEL accels[] = {
+        { FVIRTKEY | FCONTROL, 'O', IDM_FILE_OPEN },
+        { FVIRTKEY | FCONTROL, 'W', IDM_FILE_CLOSE },
+        { FVIRTKEY | FCONTROL, VK_OEM_PLUS, IDM_VIEW_ZOOM_IN },
+        { FVIRTKEY | FCONTROL, VK_ADD, IDM_VIEW_ZOOM_IN },
+        { FVIRTKEY | FCONTROL, VK_OEM_MINUS, IDM_VIEW_ZOOM_OUT },
+        { FVIRTKEY | FCONTROL, VK_SUBTRACT, IDM_VIEW_ZOOM_OUT },
+        { FVIRTKEY | FCONTROL, '0', IDM_VIEW_ZOOM_RESET },
+        { FVIRTKEY | FCONTROL, VK_NUMPAD0, IDM_VIEW_ZOOM_RESET },
+        { FVIRTKEY | FCONTROL, '1', IDM_VIEW_FIT_WIDTH },
+        { FVIRTKEY | FCONTROL, VK_NUMPAD1, IDM_VIEW_FIT_WIDTH },
+        { FVIRTKEY | FCONTROL, '2', IDM_VIEW_FIT_PAGE },
+        { FVIRTKEY | FCONTROL, VK_NUMPAD2, IDM_VIEW_FIT_PAGE }
+    };
+    m_accel.reset(CreateAcceleratorTableW(const_cast<ACCEL*>(accels), static_cast<int>(std::size(accels))));
+}
+
+void AppWindow::LayoutChildren() {
+    if (!m_frameHwnd) {
+        return;
+    }
+
+    RECT clientRc{};
+    GetClientRect(m_frameHwnd, &clientRc);
+    const int clientW = std::max<int>(1, clientRc.right - clientRc.left);
+    const int clientH = std::max<int>(1, clientRc.bottom - clientRc.top);
+
+    int statusH = 0;
+    if (m_statusHwnd) {
+        SendMessageW(m_statusHwnd, WM_SIZE, 0, 0);
+        RECT statusRc{};
+        GetWindowRect(m_statusHwnd, &statusRc);
+        statusH = std::max<int>(0, statusRc.bottom - statusRc.top);
+
+        const int parts[3] = {
+            std::max(120, clientW - ScaleDip(320, m_dpi)),
+            std::max(200, clientW - ScaleDip(190, m_dpi)),
+            -1
+        };
+        SendMessageW(m_statusHwnd, SB_SETPARTS, 3, reinterpret_cast<LPARAM>(parts));
+    }
+
+    if (m_viewportHwnd) {
+        const int viewH = std::max<int>(1, clientH - statusH);
+        SetWindowPos(
+            m_viewportHwnd,
+            nullptr,
+            0,
+            0,
+            clientW,
+            viewH,
+            SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+void AppWindow::UpdateThemeFromSystem() {
+    const bool dark = QuerySystemDarkTheme();
+    m_renderer.SetDarkTheme(dark);
+
+    if (m_frameHwnd) {
+        const BOOL darkVal = dark ? TRUE : FALSE;
+        DwmSetWindowAttribute(m_frameHwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkVal, sizeof(darkVal));
+    }
+    InvalidateViewport();
+}
+
+void AppWindow::UpdateScrollBars() {
+    if (!m_viewportHwnd) {
+        return;
+    }
+    m_updatingScrollBars = true;
+
+    const ScrollMetrics m = m_renderer.GetScrollMetrics();
+
+    SCROLLINFO siV{};
+    siV.cbSize = sizeof(siV);
+    siV.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    siV.nMin = 0;
+    siV.nMax = std::max(0, static_cast<int>(std::ceil(m.contentHeightPx)) - 1);
+    siV.nPage = std::max(1u, static_cast<UINT>(std::floor(m.viewportHeightPx)));
+    siV.nPos = static_cast<int>(std::round(m.scrollY));
+    SetScrollInfo(m_viewportHwnd, SB_VERT, &siV, TRUE);
+
+    SCROLLINFO siH{};
+    siH.cbSize = sizeof(siH);
+    siH.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    siH.nMin = 0;
+    siH.nMax = std::max(0, static_cast<int>(std::ceil(m.contentWidthPx)) - 1);
+    siH.nPage = std::max(1u, static_cast<UINT>(std::floor(m.viewportWidthPx)));
+    siH.nPos = static_cast<int>(std::round(m.scrollX));
+    SetScrollInfo(m_viewportHwnd, SB_HORZ, &siH, TRUE);
+
+    m_updatingScrollBars = false;
+}
+
+void AppWindow::UpdateChrome() {
+    const bool hasDoc = m_document.IsOpen();
+    const uint32_t pageCount = m_document.PageCount();
+    const uint32_t curPage = hasDoc ? (m_renderer.CurrentPageIndex() + 1) : 0;
+    const int zoomPct = static_cast<int>(std::round(m_renderer.EffectiveZoom() * 100.0f));
+
+    if (m_frameHwnd) {
+        if (hasDoc) {
+            wchar_t title[512]{};
+            swprintf_s(
+                title,
+                L"%s \u2014 Page %u / %u (%d%%)",
+                m_document.FileName().c_str(),
+                curPage,
+                pageCount,
+                zoomPct);
+            SetWindowTextW(m_frameHwnd, title);
+        } else {
+            SetWindowTextW(m_frameHwnd, L"PDF Viewer");
+        }
+
+        if (HMENU menu = GetMenu(m_frameHwnd)) {
+            const UINT docState = hasDoc ? MF_ENABLED : MF_GRAYED;
+            EnableMenuItem(menu, IDM_FILE_CLOSE, MF_BYCOMMAND | docState);
+            EnableMenuItem(menu, IDM_VIEW_ZOOM_IN, MF_BYCOMMAND | docState);
+            EnableMenuItem(menu, IDM_VIEW_ZOOM_OUT, MF_BYCOMMAND | docState);
+            EnableMenuItem(menu, IDM_VIEW_ZOOM_RESET, MF_BYCOMMAND | docState);
+            EnableMenuItem(menu, IDM_VIEW_FIT_WIDTH, MF_BYCOMMAND | docState);
+            EnableMenuItem(menu, IDM_VIEW_FIT_PAGE, MF_BYCOMMAND | docState);
+            EnableMenuItem(menu, IDM_NAV_FIRST, MF_BYCOMMAND | docState);
+            EnableMenuItem(menu, IDM_NAV_PREV, MF_BYCOMMAND | docState);
+            EnableMenuItem(menu, IDM_NAV_NEXT, MF_BYCOMMAND | docState);
+            EnableMenuItem(menu, IDM_NAV_LAST, MF_BYCOMMAND | docState);
+
+            const ZoomMode zm = m_renderer.GetZoomMode();
+            CheckMenuItem(menu, IDM_VIEW_FIT_WIDTH, MF_BYCOMMAND | (zm == ZoomMode::FitWidth ? MF_CHECKED : MF_UNCHECKED));
+            CheckMenuItem(menu, IDM_VIEW_FIT_PAGE, MF_BYCOMMAND | (zm == ZoomMode::FitPage ? MF_CHECKED : MF_UNCHECKED));
+            CheckMenuItem(menu, IDM_VIEW_ZOOM_RESET, MF_BYCOMMAND | (zm == ZoomMode::Custom && zoomPct == 100 ? MF_CHECKED : MF_UNCHECKED));
+        }
+    }
+
+    if (m_statusHwnd) {
+        if (hasDoc) {
+            SendMessageW(m_statusHwnd, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(m_document.FilePath().c_str()));
+
+            wchar_t pageBuf[64]{};
+            swprintf_s(pageBuf, L"Page %u / %u", curPage, pageCount);
+            SendMessageW(m_statusHwnd, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(pageBuf));
+
+            const wchar_t* modeStr = L"";
+            if (m_renderer.GetZoomMode() == ZoomMode::FitWidth) {
+                modeStr = L" (Fit Width)";
+            } else if (m_renderer.GetZoomMode() == ZoomMode::FitPage) {
+                modeStr = L" (Fit Page)";
+            }
+
+            wchar_t zoomBuf[96]{};
+            swprintf_s(zoomBuf, L"%d%%%s | %u DPI", zoomPct, modeStr, m_dpi);
+            SendMessageW(m_statusHwnd, SB_SETTEXTW, 2, reinterpret_cast<LPARAM>(zoomBuf));
+        } else {
+            SendMessageW(m_statusHwnd, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(L"Ready \u2014 Drop a PDF or press Ctrl+O"));
+            SendMessageW(m_statusHwnd, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(L"No document"));
+
+            wchar_t dpiBuf[48]{};
+            swprintf_s(dpiBuf, L"%u DPI", m_dpi);
+            SendMessageW(m_statusHwnd, SB_SETTEXTW, 2, reinterpret_cast<LPARAM>(dpiBuf));
+        }
+    }
+}
+
+void AppWindow::InvalidateViewport() noexcept {
+    if (m_viewportHwnd) {
+        InvalidateRect(m_viewportHwnd, nullptr, FALSE);
+    }
+}
+
+bool AppWindow::OpenDocument(const std::wstring& filePath) {
+    PdfDocumentWrapper nextDoc;
+    const PdfLoadResult res = nextDoc.Open(filePath);
+    if (!res.ok) {
+        MessageBoxW(
+            m_frameHwnd,
+            res.errorMessage.c_str(),
+            L"Unable to Open PDF",
+            MB_OK | MB_ICONWARNING);
+        return false;
+    }
+
+    m_renderer.ClearDocument();
+    m_document = std::move(nextDoc);
+    m_renderer.SetDocument(&m_document);
+    UpdateScrollBars();
+    UpdateChrome();
+    InvalidateViewport();
+    return true;
+}
+
+void AppWindow::CloseDocument() {
+    m_renderer.ClearDocument();
+    m_document.Close();
+    UpdateScrollBars();
+    UpdateChrome();
+    InvalidateViewport();
+}
+
+void AppWindow::ShowOpenFileDialog() {
+    winrt::com_ptr<IFileOpenDialog> dialog;
+    HRESULT hr = CoCreateInstance(
+        CLSID_FileOpenDialog,
+        nullptr,
+        CLSCTX_INPROC_SERVER,
+        __uuidof(IFileOpenDialog),
+        dialog.put_void());
+    if (FAILED(hr) || !dialog) {
+        return;
+    }
+
+    static constexpr COMDLG_FILTERSPEC filters[] = {
+        { L"PDF Documents (*.pdf)", L"*.pdf" },
+        { L"All Files (*.*)", L"*.*" }
+    };
+    dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
+    dialog->SetDefaultExtension(L"pdf");
+
+    hr = dialog->Show(m_frameHwnd);
+    if (FAILED(hr)) {
+        return;
+    }
+
+    winrt::com_ptr<IShellItem> item;
+    hr = dialog->GetResult(item.put());
+    if (FAILED(hr) || !item) {
+        return;
+    }
+
+    PWSTR rawPath = nullptr;
+    hr = item->GetDisplayName(SIGDN_FILESYSPATH, &rawPath);
+    if (SUCCEEDED(hr) && rawPath) {
+        UniqueCoTaskMem<wchar_t> pathGuard(rawPath);
+        OpenDocument(pathGuard.get());
+    }
+}
+
+void AppWindow::HandleCommand(WORD commandId) {
+    switch (commandId) {
+    case IDM_FILE_OPEN:
+        ShowOpenFileDialog();
+        break;
+    case IDM_FILE_CLOSE:
+        if (m_document.IsOpen()) {
+            CloseDocument();
+        } else {
+            PostMessageW(m_frameHwnd, WM_CLOSE, 0, 0);
+        }
+        break;
+    case IDM_FILE_EXIT:
+        PostMessageW(m_frameHwnd, WM_CLOSE, 0, 0);
+        break;
+    case IDM_VIEW_ZOOM_IN:
+        if (m_document.IsOpen()) {
+            m_renderer.ZoomIn();
+            UpdateScrollBars();
+            UpdateChrome();
+            InvalidateViewport();
+        }
+        break;
+    case IDM_VIEW_ZOOM_OUT:
+        if (m_document.IsOpen()) {
+            m_renderer.ZoomOut();
+            UpdateScrollBars();
+            UpdateChrome();
+            InvalidateViewport();
+        }
+        break;
+    case IDM_VIEW_ZOOM_RESET:
+        if (m_document.IsOpen()) {
+            m_renderer.ResetZoom();
+            UpdateScrollBars();
+            UpdateChrome();
+            InvalidateViewport();
+        }
+        break;
+    case IDM_VIEW_FIT_WIDTH:
+        if (m_document.IsOpen()) {
+            m_renderer.SetZoomMode(ZoomMode::FitWidth);
+            UpdateScrollBars();
+            UpdateChrome();
+            InvalidateViewport();
+        }
+        break;
+    case IDM_VIEW_FIT_PAGE:
+        if (m_document.IsOpen()) {
+            m_renderer.SetZoomMode(ZoomMode::FitPage);
+            UpdateScrollBars();
+            UpdateChrome();
+            InvalidateViewport();
+        }
+        break;
+    case IDM_NAV_FIRST:
+        if (m_document.IsOpen()) {
+            m_renderer.ScrollToPage(0);
+            UpdateScrollBars();
+            UpdateChrome();
+            InvalidateViewport();
+        }
+        break;
+    case IDM_NAV_PREV:
+        if (m_document.IsOpen()) {
+            const uint32_t cur = m_renderer.CurrentPageIndex();
+            m_renderer.ScrollToPage(cur > 0 ? cur - 1 : 0);
+            UpdateScrollBars();
+            UpdateChrome();
+            InvalidateViewport();
+        }
+        break;
+    case IDM_NAV_NEXT:
+        if (m_document.IsOpen()) {
+            const uint32_t cur = m_renderer.CurrentPageIndex();
+            const uint32_t last = m_document.PageCount() > 0 ? m_document.PageCount() - 1 : 0;
+            m_renderer.ScrollToPage(std::min(cur + 1, last));
+            UpdateScrollBars();
+            UpdateChrome();
+            InvalidateViewport();
+        }
+        break;
+    case IDM_NAV_LAST:
+        if (m_document.IsOpen()) {
+            const uint32_t last = m_document.PageCount() > 0 ? m_document.PageCount() - 1 : 0;
+            m_renderer.ScrollToPage(last);
+            UpdateScrollBars();
+            UpdateChrome();
+            InvalidateViewport();
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+void AppWindow::HandleKeyDown(WPARAM vk) {
+    if (vk == VK_ESCAPE) {
+        if (m_document.IsOpen()) {
+            CloseDocument();
+        } else {
+            PostMessageW(m_frameHwnd, WM_CLOSE, 0, 0);
+        }
+        return;
+    }
+
+    if (!m_document.IsOpen()) {
+        return;
+    }
+
+    const float lineStep = static_cast<float>(ScaleDip(48, m_dpi));
+    switch (vk) {
+    case VK_PRIOR: // PageUp
+        HandleCommand(IDM_NAV_PREV);
+        break;
+    case VK_NEXT: // PageDown
+        HandleCommand(IDM_NAV_NEXT);
+        break;
+    case VK_HOME:
+        HandleCommand(IDM_NAV_FIRST);
+        break;
+    case VK_END:
+        HandleCommand(IDM_NAV_LAST);
+        break;
+    case VK_UP:
+        m_renderer.ScrollBy(0.0f, -lineStep);
+        UpdateScrollBars();
+        UpdateChrome();
+        InvalidateViewport();
+        break;
+    case VK_DOWN:
+        m_renderer.ScrollBy(0.0f, lineStep);
+        UpdateScrollBars();
+        UpdateChrome();
+        InvalidateViewport();
+        break;
+    case VK_LEFT:
+        m_renderer.ScrollBy(-lineStep, 0.0f);
+        UpdateScrollBars();
+        InvalidateViewport();
+        break;
+    case VK_RIGHT:
+        m_renderer.ScrollBy(lineStep, 0.0f);
+        UpdateScrollBars();
+        InvalidateViewport();
+        break;
+    default:
+        break;
+    }
+}
+
+void AppWindow::HandleMouseWheel(WPARAM wParam, LPARAM lParam, bool horizontal) {
+    if (!m_document.IsOpen()) {
+        return;
+    }
+
+    const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+    const WORD keys = GET_KEYSTATE_WPARAM(wParam);
+
+    if (!horizontal && (keys & MK_CONTROL) != 0) {
+        POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        ScreenToClient(m_viewportHwnd, &pt);
+
+        const float steps = static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA);
+        const float factor = std::pow(1.15f, steps);
+        const float targetZoom = m_renderer.EffectiveZoom() * factor;
+
+        m_renderer.ZoomAtViewportPoint(targetZoom, static_cast<float>(pt.x), static_cast<float>(pt.y));
+        UpdateScrollBars();
+        UpdateChrome();
+        InvalidateViewport();
+        return;
+    }
+
+    const bool shiftHeld = (keys & MK_SHIFT) != 0;
+    const float scrollPerNotch = static_cast<float>(ScaleDip(96, m_dpi));
+
+    if (horizontal || shiftHeld) {
+        m_wheelAccumX += delta;
+        const float px = (static_cast<float>(m_wheelAccumX) / static_cast<float>(WHEEL_DELTA)) * scrollPerNotch;
+        m_wheelAccumX = 0;
+        m_renderer.ScrollBy(horizontal ? px : -px, 0.0f);
+    } else {
+        m_wheelAccumY += delta;
+        const float px = -(static_cast<float>(m_wheelAccumY) / static_cast<float>(WHEEL_DELTA)) * scrollPerNotch;
+        m_wheelAccumY = 0;
+        m_renderer.ScrollBy(0.0f, px);
+    }
+
+    UpdateScrollBars();
+    UpdateChrome();
+    InvalidateViewport();
+}
+
+void AppWindow::HandleScrollBar(int bar, WPARAM wParam) {
+    if (!m_document.IsOpen() || m_updatingScrollBars) {
+        return;
+    }
+
+    SCROLLINFO si{};
+    si.cbSize = sizeof(si);
+    si.fMask = SIF_ALL;
+    if (!GetScrollInfo(m_viewportHwnd, bar, &si)) {
+        return;
+    }
+
+    const int lineStep = ScaleDip(40, m_dpi);
+    int pos = si.nPos;
+    switch (LOWORD(wParam)) {
+    case SB_TOP:
+        pos = si.nMin;
+        break;
+    case SB_BOTTOM:
+        pos = si.nMax;
+        break;
+    case SB_LINEUP:
+        pos -= lineStep;
+        break;
+    case SB_LINEDOWN:
+        pos += lineStep;
+        break;
+    case SB_PAGEUP:
+        pos -= static_cast<int>(si.nPage);
+        break;
+    case SB_PAGEDOWN:
+        pos += static_cast<int>(si.nPage);
+        break;
+    case SB_THUMBTRACK:
+    case SB_THUMBPOSITION:
+        pos = si.nTrackPos;
+        break;
+    default:
+        return;
+    }
+
+    const ScrollMetrics m = m_renderer.GetScrollMetrics();
+    if (bar == SB_VERT) {
+        m_renderer.SetScrollPosition(m.scrollX, static_cast<float>(pos));
+    } else {
+        m_renderer.SetScrollPosition(static_cast<float>(pos), m.scrollY);
+    }
+
+    UpdateScrollBars();
+    UpdateChrome();
+    InvalidateViewport();
+}
+
+LRESULT CALLBACK AppWindow::FrameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    AppWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        self = static_cast<AppWindow*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->m_frameHwnd = hwnd;
+    } else {
+        self = reinterpret_cast<AppWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+
+    if (self) {
+        return self->HandleFrameMessage(msg, wParam, lParam);
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+LRESULT CALLBACK AppWindow::ViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    AppWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        self = static_cast<AppWindow*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->m_viewportHwnd = hwnd;
+    } else {
+        self = reinterpret_cast<AppWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+
+    if (self) {
+        return self->HandleViewportMessage(msg, wParam, lParam);
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+LRESULT AppWindow::HandleFrameMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_SIZE:
+        LayoutChildren();
+        return 0;
+
+    case WM_SETFOCUS:
+        if (m_viewportHwnd) {
+            SetFocus(m_viewportHwnd);
+        }
+        return 0;
+
+    case WM_COMMAND:
+        HandleCommand(LOWORD(wParam));
+        return 0;
+
+    case WM_DROPFILES: {
+        ScopedDropHandle drop(reinterpret_cast<HDROP>(wParam));
+        const UINT len = DragQueryFileW(drop.hDrop, 0, nullptr, 0);
+        if (len > 0) {
+            std::wstring path(len + 1, L'\0');
+            if (DragQueryFileW(drop.hDrop, 0, path.data(), len + 1) > 0) {
+                path.resize(len);
+                OpenDocument(path);
+            }
+        }
+        return 0;
+    }
+
+    case WM_DPICHANGED: {
+        m_dpi = HIWORD(wParam);
+        const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+        if (suggested) {
+            SetWindowPos(
+                m_frameHwnd,
+                nullptr,
+                suggested->left,
+                suggested->top,
+                suggested->right - suggested->left,
+                suggested->bottom - suggested->top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        LayoutChildren();
+        m_renderer.SetDpi(m_dpi);
+        UpdateScrollBars();
+        UpdateChrome();
+        InvalidateViewport();
+        return 0;
+    }
+
+    case WM_SETTINGCHANGE:
+        if (lParam != 0 && wcscmp(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0) {
+            UpdateThemeFromSystem();
+        }
+        return 0;
+
+    case WM_DESTROY:
+        m_renderer.Shutdown();
+        m_document.Close();
+        PostQuitMessage(0);
+        return 0;
+
+    default:
+        return DefWindowProcW(m_frameHwnd, msg, wParam, lParam);
+    }
+}
+
+LRESULT AppWindow::HandleViewportMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_SIZE: {
+        const uint32_t w = static_cast<uint32_t>(std::max<int>(1, LOWORD(lParam)));
+        const uint32_t h = static_cast<uint32_t>(std::max<int>(1, HIWORD(lParam)));
+        m_renderer.Resize(w, h);
+        UpdateScrollBars();
+        UpdateChrome();
+        InvalidateViewport();
+        return 0;
+    }
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        BeginPaint(m_viewportHwnd, &ps);
+        m_renderer.Render();
+        EndPaint(m_viewportHwnd, &ps);
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN:
+        SetFocus(m_viewportHwnd);
+        return 0;
+
+    case WM_KEYDOWN:
+        HandleKeyDown(wParam);
+        return 0;
+
+    case WM_MOUSEWHEEL:
+        HandleMouseWheel(wParam, lParam, false);
+        return 0;
+
+    case WM_MOUSEHWHEEL:
+        HandleMouseWheel(wParam, lParam, true);
+        return 0;
+
+    case WM_VSCROLL:
+        HandleScrollBar(SB_VERT, wParam);
+        return 0;
+
+    case WM_HSCROLL:
+        HandleScrollBar(SB_HORZ, wParam);
+        return 0;
+
+    default:
+        return DefWindowProcW(m_viewportHwnd, msg, wParam, lParam);
+    }
+}
+
+} // namespace reader
