@@ -52,7 +52,21 @@ enum CommandId : WORD {
     IDM_MARK_UNDERLINE = 4005,
     IDM_MARK_BOX = 4006,
     IDM_MARK_CLEAR_SELECTION = 4007,
-    IDM_MARK_DELETE = 4008
+    IDM_MARK_DELETE = 4008,
+    IDM_MARK_UNDO = 4009,
+    IDM_MARK_REDO = 4010,
+    IDM_MARK_CLEAR_ALL = 4011,
+    IDM_MARK_EDIT_COLOR_YELLOW = 4012,
+    IDM_MARK_EDIT_COLOR_GREEN = 4013,
+    IDM_MARK_EDIT_COLOR_BLUE = 4014,
+    IDM_MARK_EDIT_COLOR_PINK = 4015,
+    IDM_MARK_EDIT_COLOR_RED = 4016,
+    IDM_MARK_EDIT_STYLE_HIGHLIGHT = 4017,
+    IDM_MARK_EDIT_STYLE_UNDERLINE = 4018,
+    IDM_MARK_EDIT_STYLE_BOX = 4019,
+    IDM_MARK_JUMP_EMPTY = 4099,
+    IDM_MARK_JUMP_BASE = 4100,
+    IDM_MARK_JUMP_END = 4149
 };
 
 struct CoTaskMemDeleter {
@@ -233,6 +247,7 @@ bool AppWindow::Create(HINSTANCE instance, int showCmd, const std::wstring& init
     DragAcceptFiles(m_frameHwnd, TRUE);
     m_recentFiles.Load();
     UpdateRecentFilesMenu();
+    UpdateMarksMenu();
     {
         const ZoomState savedZoom = m_stateStore.LoadZoomState();
         m_renderer.SetCustomZoom(savedZoom.customZoom);
@@ -269,15 +284,25 @@ void AppWindow::CreateMenusAndAccelerators() {
     UniqueMenu menuBar(CreateMenu());
     UniqueMenu fileMenu(CreatePopupMenu());
     UniqueMenu recentMenu(CreatePopupMenu());
+    UniqueMenu editMenu(CreatePopupMenu());
     UniqueMenu viewMenu(CreatePopupMenu());
     UniqueMenu navMenu(CreatePopupMenu());
+    UniqueMenu marksMenu(CreatePopupMenu());
 
     m_recentMenu = recentMenu.get();
+    m_marksMenu = marksMenu.get();
+
     AppendMenuW(fileMenu.get(), MF_STRING, IDM_FILE_OPEN, L"&Open...\tCtrl+O");
     AppendMenuW(fileMenu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(recentMenu.release()), L"Open &Recent");
     AppendMenuW(fileMenu.get(), MF_STRING, IDM_FILE_CLOSE, L"&Close\tCtrl+W");
     AppendMenuW(fileMenu.get(), MF_SEPARATOR, 0, nullptr);
     AppendMenuW(fileMenu.get(), MF_STRING, IDM_FILE_EXIT, L"E&xit");
+
+    AppendMenuW(editMenu.get(), MF_STRING, IDM_MARK_UNDO, L"&Undo Mark\tCtrl+Z");
+    AppendMenuW(editMenu.get(), MF_STRING, IDM_MARK_REDO, L"&Redo Mark\tCtrl+Y");
+    AppendMenuW(editMenu.get(), MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(editMenu.get(), MF_STRING, IDM_MARK_DELETE, L"&Delete Selected Mark\tDel");
+    AppendMenuW(editMenu.get(), MF_STRING, IDM_MARK_CLEAR_ALL, L"&Clear All Marks");
 
     AppendMenuW(viewMenu.get(), MF_STRING, IDM_VIEW_ZOOM_IN, L"Zoom &In\tCtrl++");
     AppendMenuW(viewMenu.get(), MF_STRING, IDM_VIEW_ZOOM_OUT, L"Zoom &Out\tCtrl+-");
@@ -292,14 +317,18 @@ void AppWindow::CreateMenusAndAccelerators() {
     AppendMenuW(navMenu.get(), MF_STRING, IDM_NAV_LAST, L"&Last Page\tEnd");
 
     AppendMenuW(menuBar.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(fileMenu.release()), L"&File");
+    AppendMenuW(menuBar.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(editMenu.release()), L"&Edit");
     AppendMenuW(menuBar.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(viewMenu.release()), L"&View");
     AppendMenuW(menuBar.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(navMenu.release()), L"&Navigate");
+    AppendMenuW(menuBar.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(marksMenu.release()), L"&Marks");
 
     m_menuBar = std::move(menuBar);
 
     static constexpr ACCEL accels[] = {
         { FVIRTKEY | FCONTROL, 'O', IDM_FILE_OPEN },
         { FVIRTKEY | FCONTROL, 'W', IDM_FILE_CLOSE },
+        { FVIRTKEY | FCONTROL, 'Z', IDM_MARK_UNDO },
+        { FVIRTKEY | FCONTROL, 'Y', IDM_MARK_REDO },
         { FVIRTKEY | FCONTROL, VK_OEM_PLUS, IDM_VIEW_ZOOM_IN },
         { FVIRTKEY | FCONTROL, VK_ADD, IDM_VIEW_ZOOM_IN },
         { FVIRTKEY | FCONTROL, VK_OEM_MINUS, IDM_VIEW_ZOOM_OUT },
@@ -344,6 +373,48 @@ void AppWindow::UpdateRecentFilesMenu() {
 
     AppendMenuW(m_recentMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m_recentMenu, MF_STRING, IDM_FILE_RECENT_CLEAR, L"&Clear Recent Files");
+}
+
+void AppWindow::UpdateMarksMenu() {
+    if (!m_marksMenu) {
+        return;
+    }
+
+    while (GetMenuItemCount(m_marksMenu) > 0) {
+        DeleteMenu(m_marksMenu, 0, MF_BYPOSITION);
+    }
+
+    const auto& marks = m_annotations.Marks();
+    if (!m_document.IsOpen() || marks.empty()) {
+        AppendMenuW(m_marksMenu, MF_STRING | MF_GRAYED, IDM_MARK_JUMP_EMPTY, L"(No Marks)");
+        return;
+    }
+
+    const size_t maxItems = static_cast<size_t>(IDM_MARK_JUMP_END - IDM_MARK_JUMP_BASE + 1);
+    const size_t count = std::min(marks.size(), maxItems);
+    for (size_t i = 0; i < count; ++i) {
+        const auto& m = marks[i];
+        const wchar_t* styleName = L"Highlight";
+        if (m.style == MarkStyle::Underline) {
+            styleName = L"Underline";
+        } else if (m.style == MarkStyle::Box) {
+            styleName = L"Box";
+        }
+        wchar_t label[128]{};
+        swprintf_s(
+            label,
+            L"Page %u \u2014 %s (#%llu)",
+            m.pageIndex + 1,
+            styleName,
+            static_cast<unsigned long long>(m.id));
+        const UINT flags = MF_STRING |
+            ((m_selectedMarkId && *m_selectedMarkId == m.id) ? MF_CHECKED : MF_UNCHECKED);
+        AppendMenuW(
+            m_marksMenu,
+            flags,
+            static_cast<UINT_PTR>(IDM_MARK_JUMP_BASE + i),
+            label);
+    }
 }
 
 void AppWindow::LayoutChildren() {
@@ -457,6 +528,10 @@ void AppWindow::UpdateChrome() {
             EnableMenuItem(menu, IDM_NAV_PREV, MF_BYCOMMAND | docState);
             EnableMenuItem(menu, IDM_NAV_NEXT, MF_BYCOMMAND | docState);
             EnableMenuItem(menu, IDM_NAV_LAST, MF_BYCOMMAND | docState);
+            EnableMenuItem(menu, IDM_MARK_UNDO, MF_BYCOMMAND | ((hasDoc && m_annotations.CanUndo()) ? MF_ENABLED : MF_GRAYED));
+            EnableMenuItem(menu, IDM_MARK_REDO, MF_BYCOMMAND | ((hasDoc && m_annotations.CanRedo()) ? MF_ENABLED : MF_GRAYED));
+            EnableMenuItem(menu, IDM_MARK_DELETE, MF_BYCOMMAND | ((hasDoc && m_selectedMarkId.has_value()) ? MF_ENABLED : MF_GRAYED));
+            EnableMenuItem(menu, IDM_MARK_CLEAR_ALL, MF_BYCOMMAND | ((hasDoc && !m_annotations.Marks().empty()) ? MF_ENABLED : MF_GRAYED));
 
             const ZoomMode zm = m_renderer.GetZoomMode();
             CheckMenuItem(menu, IDM_VIEW_FIT_WIDTH, MF_BYCOMMAND | (zm == ZoomMode::FitWidth ? MF_CHECKED : MF_UNCHECKED));
@@ -518,6 +593,12 @@ void AppWindow::SaveCurrentDocumentPosition() const {
         });
 }
 
+void AppWindow::SaveAnnotationsForCurrentDocument() const {
+    if (m_document.IsOpen()) {
+        m_annotations.SaveForDocument(m_document.FilePath());
+    }
+}
+
 bool AppWindow::OpenDocument(const std::wstring& filePath) {
     PdfDocumentWrapper nextDoc;
     const PdfLoadResult res = nextDoc.Open(filePath);
@@ -531,6 +612,7 @@ bool AppWindow::OpenDocument(const std::wstring& filePath) {
     }
 
     SaveCurrentDocumentPosition();
+    SaveAnnotationsForCurrentDocument();
     m_renderer.ClearDocument();
     m_annotations.Clear();
     m_selectedMarkId.reset();
@@ -538,7 +620,9 @@ bool AppWindow::OpenDocument(const std::wstring& filePath) {
     m_document = std::move(nextDoc);
     m_recentFiles.Add(m_document.FilePath());
     m_stateStore.SaveLastActiveDocument(m_document.FilePath());
+    m_annotations.LoadForDocument(m_document.FilePath());
     UpdateRecentFilesMenu();
+    UpdateMarksMenu();
     m_renderer.SetDocument(&m_document);
 
     if (const auto savedPos = m_stateStore.LoadDocumentState(m_document.FilePath())) {
@@ -556,12 +640,14 @@ bool AppWindow::OpenDocument(const std::wstring& filePath) {
 
 void AppWindow::CloseDocument() {
     SaveCurrentDocumentPosition();
+    SaveAnnotationsForCurrentDocument();
     m_stateStore.SaveLastActiveDocument(L"");
     m_renderer.ClearDocument();
     m_annotations.Clear();
     m_selectedMarkId.reset();
     m_isDraggingSelection = false;
     m_document.Close();
+    UpdateMarksMenu();
     UpdateScrollBars();
     UpdateChrome();
     InvalidateViewport();
@@ -612,6 +698,22 @@ void AppWindow::HandleCommand(WORD commandId) {
         if (idx < items.size()) {
             const std::wstring path = items[idx];
             OpenDocument(path);
+        }
+        return;
+    }
+
+    if (commandId >= IDM_MARK_JUMP_BASE && commandId <= IDM_MARK_JUMP_END) {
+        const size_t idx = static_cast<size_t>(commandId - IDM_MARK_JUMP_BASE);
+        const auto& marks = m_annotations.Marks();
+        if (idx < marks.size() && m_document.IsOpen()) {
+            const auto& m = marks[idx];
+            m_selectedMarkId = m.id;
+            m_renderer.SetSelectedMarkId(m.id);
+            m_renderer.ScrollToPage(m.pageIndex);
+            UpdateMarksMenu();
+            UpdateScrollBars();
+            UpdateChrome();
+            InvalidateViewport();
         }
         return;
     }
@@ -734,11 +836,77 @@ void AppWindow::HandleCommand(WORD commandId) {
         InvalidateViewport();
         break;
     case IDM_MARK_DELETE:
-        if (m_selectedMarkId) {
-            m_annotations.RemoveMark(*m_selectedMarkId);
+        if (m_selectedMarkId && m_annotations.RemoveMark(*m_selectedMarkId)) {
             m_selectedMarkId.reset();
             m_renderer.SetSelectedMarkId(std::nullopt);
+            SaveAnnotationsForCurrentDocument();
+            UpdateMarksMenu();
+            UpdateChrome();
             InvalidateViewport();
+        }
+        break;
+    case IDM_MARK_UNDO:
+        if (m_annotations.Undo()) {
+            if (m_selectedMarkId && !m_annotations.FindMark(*m_selectedMarkId)) {
+                m_selectedMarkId.reset();
+                m_renderer.SetSelectedMarkId(std::nullopt);
+            }
+            SaveAnnotationsForCurrentDocument();
+            UpdateMarksMenu();
+            UpdateChrome();
+            InvalidateViewport();
+        }
+        break;
+    case IDM_MARK_REDO:
+        if (m_annotations.Redo()) {
+            SaveAnnotationsForCurrentDocument();
+            UpdateMarksMenu();
+            UpdateChrome();
+            InvalidateViewport();
+        }
+        break;
+    case IDM_MARK_CLEAR_ALL:
+        if (!m_annotations.Marks().empty()) {
+            m_annotations.Clear();
+            m_selectedMarkId.reset();
+            m_renderer.SetSelectedMarkId(std::nullopt);
+            SaveAnnotationsForCurrentDocument();
+            UpdateMarksMenu();
+            UpdateChrome();
+            InvalidateViewport();
+        }
+        break;
+    case IDM_MARK_EDIT_COLOR_YELLOW:
+    case IDM_MARK_EDIT_COLOR_GREEN:
+    case IDM_MARK_EDIT_COLOR_BLUE:
+    case IDM_MARK_EDIT_COLOR_PINK:
+    case IDM_MARK_EDIT_COLOR_RED:
+        if (m_selectedMarkId) {
+            MarkColor c{ 255, 235, 59 };
+            if (commandId == IDM_MARK_EDIT_COLOR_GREEN) c = MarkColor{ 102, 187, 106 };
+            else if (commandId == IDM_MARK_EDIT_COLOR_BLUE) c = MarkColor{ 66, 165, 245 };
+            else if (commandId == IDM_MARK_EDIT_COLOR_PINK) c = MarkColor{ 236, 64, 122 };
+            else if (commandId == IDM_MARK_EDIT_COLOR_RED) c = MarkColor{ 229, 57, 53 };
+            if (m_annotations.UpdateMarkColor(*m_selectedMarkId, c)) {
+                SaveAnnotationsForCurrentDocument();
+                UpdateChrome();
+                InvalidateViewport();
+            }
+        }
+        break;
+    case IDM_MARK_EDIT_STYLE_HIGHLIGHT:
+    case IDM_MARK_EDIT_STYLE_UNDERLINE:
+    case IDM_MARK_EDIT_STYLE_BOX:
+        if (m_selectedMarkId) {
+            MarkStyle s = MarkStyle::Highlight;
+            if (commandId == IDM_MARK_EDIT_STYLE_UNDERLINE) s = MarkStyle::Underline;
+            else if (commandId == IDM_MARK_EDIT_STYLE_BOX) s = MarkStyle::Box;
+            if (m_annotations.UpdateMarkStyle(*m_selectedMarkId, s)) {
+                SaveAnnotationsForCurrentDocument();
+                UpdateMarksMenu();
+                UpdateChrome();
+                InvalidateViewport();
+            }
         }
         break;
     default:
@@ -998,6 +1166,8 @@ void AppWindow::HandleMouseUp(int x, int y) {
     const auto sel = m_renderer.GetActiveSelection();
     if (!sel.hasSelection || (sel.rect.Width() < 0.005f && sel.rect.Height() < 0.005f)) {
         m_renderer.ClearActiveSelection();
+        UpdateMarksMenu();
+        UpdateChrome();
         InvalidateViewport();
         return;
     }
@@ -1030,6 +1200,21 @@ void AppWindow::ShowSelectionContextMenu(int screenX, int screenY) {
         AppendMenuW(popup.get(), MF_SEPARATOR, 0, nullptr);
         AppendMenuW(popup.get(), MF_STRING, IDM_MARK_CLEAR_SELECTION, L"Clear Selection");
     } else if (hasMark) {
+        UniqueMenu colorMenu(CreatePopupMenu());
+        AppendMenuW(colorMenu.get(), MF_STRING, IDM_MARK_EDIT_COLOR_YELLOW, L"Yellow");
+        AppendMenuW(colorMenu.get(), MF_STRING, IDM_MARK_EDIT_COLOR_GREEN, L"Green");
+        AppendMenuW(colorMenu.get(), MF_STRING, IDM_MARK_EDIT_COLOR_BLUE, L"Blue");
+        AppendMenuW(colorMenu.get(), MF_STRING, IDM_MARK_EDIT_COLOR_PINK, L"Pink");
+        AppendMenuW(colorMenu.get(), MF_STRING, IDM_MARK_EDIT_COLOR_RED, L"Red");
+
+        UniqueMenu styleMenu(CreatePopupMenu());
+        AppendMenuW(styleMenu.get(), MF_STRING, IDM_MARK_EDIT_STYLE_HIGHLIGHT, L"Highlight");
+        AppendMenuW(styleMenu.get(), MF_STRING, IDM_MARK_EDIT_STYLE_UNDERLINE, L"Underline");
+        AppendMenuW(styleMenu.get(), MF_STRING, IDM_MARK_EDIT_STYLE_BOX, L"Box Outline");
+
+        AppendMenuW(popup.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(colorMenu.release()), L"Change Color");
+        AppendMenuW(popup.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(styleMenu.release()), L"Change Style");
+        AppendMenuW(popup.get(), MF_SEPARATOR, 0, nullptr);
         AppendMenuW(popup.get(), MF_STRING, IDM_MARK_DELETE, L"Delete Mark\tDel");
     }
 
@@ -1052,6 +1237,9 @@ void AppWindow::ApplyMarkToActiveSelection(MarkStyle style, MarkColor color) {
     m_selectedMarkId = id;
     m_renderer.SetSelectedMarkId(id);
     m_renderer.ClearActiveSelection();
+    SaveAnnotationsForCurrentDocument();
+    UpdateMarksMenu();
+    UpdateChrome();
     InvalidateViewport();
 }
 
@@ -1148,6 +1336,7 @@ LRESULT AppWindow::HandleFrameMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_DESTROY:
         SaveCurrentDocumentPosition();
+        SaveAnnotationsForCurrentDocument();
         m_renderer.Shutdown();
         m_document.Close();
         PostQuitMessage(0);

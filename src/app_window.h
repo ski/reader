@@ -53,6 +53,7 @@ private:
 
     void CreateMenusAndAccelerators();
     void UpdateRecentFilesMenu();
+    void UpdateMarksMenu();
     void LayoutChildren();
     void UpdateThemeFromSystem();
     void UpdateScrollBars();
@@ -60,6 +61,7 @@ private:
     void InvalidateViewport() noexcept;
     void SaveZoomPreference() const;
     void SaveCurrentDocumentPosition() const;
+    void SaveAnnotationsForCurrentDocument() const;
 
     bool OpenDocument(const std::wstring& filePath);
     void CloseDocument();
@@ -82,6 +84,7 @@ private:
 
     UniqueMenu m_menuBar;
     HMENU m_recentMenu = nullptr;
+    HMENU m_marksMenu = nullptr;
     UniqueAccel m_accel;
 
     uint32_t m_dpi = 96;

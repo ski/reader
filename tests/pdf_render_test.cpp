@@ -327,6 +327,42 @@ int main() {
 
         ASSERT_TRUE(annotations.RemoveMark(id1), "RemoveMark(id1) should succeed");
         ASSERT_TRUE(annotations.Marks().size() == 1, "Should have 1 mark after removal");
+
+        // Undo / Redo + Edit + Disk persistence round-trip
+        ASSERT_TRUE(annotations.CanUndo() && annotations.Undo(), "Undo should restore removed mark id1");
+        ASSERT_TRUE(annotations.Marks().size() == 2, "Should have 2 marks after Undo");
+        ASSERT_TRUE(annotations.CanRedo() && annotations.Redo(), "Redo should re-remove id1");
+        ASSERT_TRUE(annotations.Marks().size() == 1, "Should have 1 mark after Redo");
+
+        ASSERT_TRUE(annotations.UpdateMarkStyle(id2, reader::MarkStyle::Underline), "UpdateMarkStyle should succeed");
+        ASSERT_TRUE(annotations.UpdateMarkColor(id2, reader::MarkColor{ 229, 57, 53 }), "UpdateMarkColor should succeed");
+        ASSERT_TRUE(annotations.UpdateMarkNote(id2, L"Line 1\nLine 2\tTabbed"), "UpdateMarkNote should succeed");
+
+        const std::filesystem::path annotDir = tempDir / ("native_pdf_annot_test_" + std::to_string(pid));
+        struct AnnotDirCleanup {
+            std::filesystem::path dir;
+            ~AnnotDirCleanup() {
+                std::error_code ec;
+                std::filesystem::remove_all(dir, ec);
+            }
+        } annotCleanup{ annotDir };
+
+        reader::AnnotationStore diskStore(annotDir.wstring());
+        const auto savedId = diskStore.AddMark(
+            1,
+            reader::NormalizedRect{ 0.1f, 0.2f, 0.8f, 0.4f },
+            reader::MarkStyle::Underline,
+            reader::MarkColor{ 102, 187, 106 },
+            L"Key insight:\nCheck linker\tstep");
+        ASSERT_TRUE(diskStore.SaveForDocument(L"C:\\Books\\CSAPP.pdf"), "SaveForDocument should succeed");
+
+        reader::AnnotationStore loadedStore(annotDir.wstring());
+        ASSERT_TRUE(loadedStore.LoadForDocument(L"c:\\books\\csapp.pdf"), "LoadForDocument should succeed case-insensitively");
+        ASSERT_TRUE(loadedStore.Marks().size() == 1, "Loaded store should have 1 mark");
+        ASSERT_TRUE(loadedStore.Marks()[0].id == savedId, "Loaded mark id should match");
+        ASSERT_TRUE(loadedStore.Marks()[0].style == reader::MarkStyle::Underline, "Loaded mark style should match");
+        ASSERT_TRUE(loadedStore.Marks()[0].note == L"Key insight:\nCheck linker\tstep", "Loaded mark note should unescape newlines/tabs");
+
         annotations.Clear();
         ASSERT_TRUE(annotations.Marks().empty(), "Clear() should empty AnnotationStore");
 
