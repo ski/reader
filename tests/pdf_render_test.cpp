@@ -1,6 +1,7 @@
 #include "pdf_document.h"
 #include "recent_files.h"
 #include "renderer.h"
+#include "viewer_state.h"
 
 #include <cmath>
 #include <cstdio>
@@ -262,6 +263,37 @@ int main() {
         reader::RecentFilesStore afterClear(testSubKey, 3);
         afterClear.Load();
         ASSERT_TRUE(afterClear.Items().empty(), "RecentFilesStore should be empty after Clear()");
+    }
+
+    // 7. ViewerStateStore zoom & per-document scroll state persistence
+    {
+        const std::wstring testRoot = L"Software\\NativePdfViewerStateTest_" + std::to_wstring(pid);
+        struct StateRegCleanup {
+            std::wstring key;
+            ~StateRegCleanup() {
+                RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str());
+            }
+        } stateCleanup{ testRoot };
+
+        reader::ViewerStateStore store(testRoot);
+        store.SaveZoomState(reader::ZoomState{ reader::ZoomMode::Custom, 1.45f });
+
+        const std::wstring docPath = L"C:\\Docs\\SampleBook.pdf";
+        store.SaveDocumentState(docPath, reader::DocumentScrollState{ 2, 12.5f, 1480.25f });
+
+        reader::ViewerStateStore reloaded(testRoot);
+        const auto zoom = reloaded.LoadZoomState();
+        ASSERT_TRUE(zoom.mode == reader::ZoomMode::Custom, "Saved zoom mode should be Custom");
+        ASSERT_TRUE(std::abs(zoom.customZoom - 1.45f) < 0.005f, "Saved custom zoom should be ~1.45");
+
+        const auto docState = reloaded.LoadDocumentState(L"c:\\docs\\samplebook.pdf");
+        ASSERT_TRUE(docState.has_value(), "Saved document state should load case-insensitively");
+        ASSERT_TRUE(docState->pageIndex == 2, "Saved pageIndex should be 2");
+        ASSERT_TRUE(std::abs(docState->scrollX - 12.5f) < 0.01f, "Saved scrollX should be ~12.5");
+        ASSERT_TRUE(std::abs(docState->scrollY - 1480.25f) < 0.01f, "Saved scrollY should be ~1480.25");
+
+        const auto missingState = reloaded.LoadDocumentState(L"C:\\Docs\\NeverOpened.pdf");
+        ASSERT_TRUE(!missingState.has_value(), "Unopened document should return nullopt");
     }
 
     std::cout << "All pdf_render_test assertions passed. CacheEntries=" << renderer.CacheEntryCount() << "\n";

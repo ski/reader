@@ -3,6 +3,7 @@
 #include "pdf_document.h"
 #include "recent_files.h"
 #include "renderer.h"
+#include "viewer_state.h"
 
 #include <memory>
 #include <string>
@@ -55,6 +56,8 @@ private:
     void UpdateScrollBars();
     void UpdateChrome();
     void InvalidateViewport() noexcept;
+    void SaveZoomPreference() const;
+    void SaveCurrentDocumentPosition() const;
 
     bool OpenDocument(const std::wstring& filePath);
     void CloseDocument();
@@ -80,6 +83,7 @@ private:
     bool m_updatingScrollBars = false;
 
     RecentFilesStore m_recentFiles;
+    ViewerStateStore m_stateStore;
     PdfDocumentWrapper m_document;
     Renderer m_renderer;
 };

@@ -69,6 +69,7 @@ public:
 
     void SetZoomMode(ZoomMode mode);
     ZoomMode GetZoomMode() const noexcept { return m_zoomMode; }
+    float CustomZoom() const noexcept { return m_customZoom; }
     void SetCustomZoom(float zoom);
     void ZoomAtViewportPoint(float newZoom, float cursorXPx, float cursorYPx);
     void ZoomIn();

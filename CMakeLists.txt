@@ -14,6 +14,8 @@ add_library(pdf_viewer_core STATIC
     src/recent_files.cpp
     src/renderer.h
     src/renderer.cpp
+    src/viewer_state.h
+    src/viewer_state.cpp
 )
 
 target_include_directories(pdf_viewer_core

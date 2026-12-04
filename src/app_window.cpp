@@ -224,6 +224,13 @@ bool AppWindow::Create(HINSTANCE instance, int showCmd, const std::wstring& init
     DragAcceptFiles(m_frameHwnd, TRUE);
     m_recentFiles.Load();
     UpdateRecentFilesMenu();
+    {
+        const ZoomState savedZoom = m_stateStore.LoadZoomState();
+        m_renderer.SetCustomZoom(savedZoom.customZoom);
+        if (savedZoom.mode != ZoomMode::Custom) {
+            m_renderer.SetZoomMode(savedZoom.mode);
+        }
+    }
     UpdateThemeFromSystem();
     UpdateScrollBars();
     UpdateChrome();
@@ -473,6 +480,24 @@ void AppWindow::InvalidateViewport() noexcept {
     }
 }
 
+void AppWindow::SaveZoomPreference() const {
+    m_stateStore.SaveZoomState(ZoomState{ m_renderer.GetZoomMode(), m_renderer.CustomZoom() });
+}
+
+void AppWindow::SaveCurrentDocumentPosition() const {
+    if (!m_document.IsOpen()) {
+        return;
+    }
+    const ScrollMetrics m = m_renderer.GetScrollMetrics();
+    m_stateStore.SaveDocumentState(
+        m_document.FilePath(),
+        DocumentScrollState{
+            m_renderer.CurrentPageIndex(),
+            m.scrollX,
+            m.scrollY
+        });
+}
+
 bool AppWindow::OpenDocument(const std::wstring& filePath) {
     PdfDocumentWrapper nextDoc;
     const PdfLoadResult res = nextDoc.Open(filePath);
@@ -485,11 +510,20 @@ bool AppWindow::OpenDocument(const std::wstring& filePath) {
         return false;
     }
 
+    SaveCurrentDocumentPosition();
     m_renderer.ClearDocument();
     m_document = std::move(nextDoc);
     m_recentFiles.Add(m_document.FilePath());
     UpdateRecentFilesMenu();
     m_renderer.SetDocument(&m_document);
+
+    if (const auto savedPos = m_stateStore.LoadDocumentState(m_document.FilePath())) {
+        m_renderer.SetScrollPosition(savedPos->scrollX, savedPos->scrollY);
+        if (savedPos->scrollY <= 0.0f && savedPos->pageIndex > 0) {
+            m_renderer.ScrollToPage(savedPos->pageIndex);
+        }
+    }
+
     UpdateScrollBars();
     UpdateChrome();
     InvalidateViewport();
@@ -497,6 +531,7 @@ bool AppWindow::OpenDocument(const std::wstring& filePath) {
 }
 
 void AppWindow::CloseDocument() {
+    SaveCurrentDocumentPosition();
     m_renderer.ClearDocument();
     m_document.Close();
     UpdateScrollBars();
@@ -574,6 +609,7 @@ void AppWindow::HandleCommand(WORD commandId) {
     case IDM_VIEW_ZOOM_IN:
         if (m_document.IsOpen()) {
             m_renderer.ZoomIn();
+            SaveZoomPreference();
             UpdateScrollBars();
             UpdateChrome();
             InvalidateViewport();
@@ -582,6 +618,7 @@ void AppWindow::HandleCommand(WORD commandId) {
     case IDM_VIEW_ZOOM_OUT:
         if (m_document.IsOpen()) {
             m_renderer.ZoomOut();
+            SaveZoomPreference();
             UpdateScrollBars();
             UpdateChrome();
             InvalidateViewport();
@@ -590,26 +627,25 @@ void AppWindow::HandleCommand(WORD commandId) {
     case IDM_VIEW_ZOOM_RESET:
         if (m_document.IsOpen()) {
             m_renderer.ResetZoom();
+            SaveZoomPreference();
             UpdateScrollBars();
             UpdateChrome();
             InvalidateViewport();
         }
         break;
     case IDM_VIEW_FIT_WIDTH:
-        if (m_document.IsOpen()) {
-            m_renderer.SetZoomMode(ZoomMode::FitWidth);
-            UpdateScrollBars();
-            UpdateChrome();
-            InvalidateViewport();
-        }
+        m_renderer.SetZoomMode(ZoomMode::FitWidth);
+        SaveZoomPreference();
+        UpdateScrollBars();
+        UpdateChrome();
+        InvalidateViewport();
         break;
     case IDM_VIEW_FIT_PAGE:
-        if (m_document.IsOpen()) {
-            m_renderer.SetZoomMode(ZoomMode::FitPage);
-            UpdateScrollBars();
-            UpdateChrome();
-            InvalidateViewport();
-        }
+        m_renderer.SetZoomMode(ZoomMode::FitPage);
+        SaveZoomPreference();
+        UpdateScrollBars();
+        UpdateChrome();
+        InvalidateViewport();
         break;
     case IDM_NAV_FIRST:
         if (m_document.IsOpen()) {
@@ -724,6 +760,7 @@ void AppWindow::HandleMouseWheel(WPARAM wParam, LPARAM lParam, bool horizontal) 
         const float targetZoom = m_renderer.EffectiveZoom() * factor;
 
         m_renderer.ZoomAtViewportPoint(targetZoom, static_cast<float>(pt.x), static_cast<float>(pt.y));
+        SaveZoomPreference();
         UpdateScrollBars();
         UpdateChrome();
         InvalidateViewport();
@@ -894,6 +931,7 @@ LRESULT AppWindow::HandleFrameMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case WM_DESTROY:
+        SaveCurrentDocumentPosition();
         m_renderer.Shutdown();
         m_document.Close();
         PostQuitMessage(0);
