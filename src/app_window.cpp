@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cwchar>
+#include <filesystem>
 #include <vector>
 
 #include <commctrl.h>
@@ -28,6 +29,10 @@ enum CommandId : WORD {
     IDM_FILE_OPEN = 1001,
     IDM_FILE_CLOSE = 1002,
     IDM_FILE_EXIT = 1003,
+    IDM_FILE_RECENT_BASE = 1100,
+    IDM_FILE_RECENT_END = 1109,
+    IDM_FILE_RECENT_CLEAR = 1199,
+    IDM_FILE_RECENT_EMPTY = 1198,
 
     IDM_VIEW_ZOOM_IN = 2001,
     IDM_VIEW_ZOOM_OUT = 2002,
@@ -82,6 +87,19 @@ bool QuerySystemDarkTheme() noexcept {
 
 int ScaleDip(int dip, uint32_t dpi) noexcept {
     return MulDiv(dip, static_cast<int>(dpi), 96);
+}
+
+std::wstring EscapeMenuMnemonics(const std::wstring& text) {
+    std::wstring escaped;
+    escaped.reserve(text.size());
+    for (wchar_t ch : text) {
+        if (ch == L'&') {
+            escaped += L"&&";
+        } else {
+            escaped += ch;
+        }
+    }
+    return escaped;
 }
 
 } // namespace
@@ -204,6 +222,8 @@ bool AppWindow::Create(HINSTANCE instance, int showCmd, const std::wstring& init
     }
 
     DragAcceptFiles(m_frameHwnd, TRUE);
+    m_recentFiles.Load();
+    UpdateRecentFilesMenu();
     UpdateThemeFromSystem();
     UpdateScrollBars();
     UpdateChrome();
@@ -221,10 +241,13 @@ bool AppWindow::Create(HINSTANCE instance, int showCmd, const std::wstring& init
 void AppWindow::CreateMenusAndAccelerators() {
     UniqueMenu menuBar(CreateMenu());
     UniqueMenu fileMenu(CreatePopupMenu());
+    UniqueMenu recentMenu(CreatePopupMenu());
     UniqueMenu viewMenu(CreatePopupMenu());
     UniqueMenu navMenu(CreatePopupMenu());
 
+    m_recentMenu = recentMenu.get();
     AppendMenuW(fileMenu.get(), MF_STRING, IDM_FILE_OPEN, L"&Open...\tCtrl+O");
+    AppendMenuW(fileMenu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(recentMenu.release()), L"Open &Recent");
     AppendMenuW(fileMenu.get(), MF_STRING, IDM_FILE_CLOSE, L"&Close\tCtrl+W");
     AppendMenuW(fileMenu.get(), MF_SEPARATOR, 0, nullptr);
     AppendMenuW(fileMenu.get(), MF_STRING, IDM_FILE_EXIT, L"E&xit");
@@ -262,6 +285,39 @@ void AppWindow::CreateMenusAndAccelerators() {
         { FVIRTKEY | FCONTROL, VK_NUMPAD2, IDM_VIEW_FIT_PAGE }
     };
     m_accel.reset(CreateAcceleratorTableW(const_cast<ACCEL*>(accels), static_cast<int>(std::size(accels))));
+}
+
+void AppWindow::UpdateRecentFilesMenu() {
+    if (!m_recentMenu) {
+        return;
+    }
+
+    while (GetMenuItemCount(m_recentMenu) > 0) {
+        DeleteMenu(m_recentMenu, 0, MF_BYPOSITION);
+    }
+
+    const auto& items = m_recentFiles.Items();
+    if (items.empty()) {
+        AppendMenuW(m_recentMenu, MF_STRING | MF_GRAYED, IDM_FILE_RECENT_EMPTY, L"(Empty)");
+        return;
+    }
+
+    const size_t count = std::min<size_t>(items.size(), IDM_FILE_RECENT_END - IDM_FILE_RECENT_BASE + 1);
+    for (size_t i = 0; i < count; ++i) {
+        const std::filesystem::path p(items[i]);
+        const std::wstring name = p.filename().wstring();
+        const std::wstring label = L"&" + std::to_wstring(i + 1) + L" " +
+                                   EscapeMenuMnemonics(name.empty() ? items[i] : name) +
+                                   L"  (" + EscapeMenuMnemonics(items[i]) + L")";
+        AppendMenuW(
+            m_recentMenu,
+            MF_STRING,
+            static_cast<UINT_PTR>(IDM_FILE_RECENT_BASE + i),
+            label.c_str());
+    }
+
+    AppendMenuW(m_recentMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m_recentMenu, MF_STRING, IDM_FILE_RECENT_CLEAR, L"&Clear Recent Files");
 }
 
 void AppWindow::LayoutChildren() {
@@ -432,6 +488,8 @@ bool AppWindow::OpenDocument(const std::wstring& filePath) {
 
     m_renderer.ClearDocument();
     m_document = std::move(nextDoc);
+    m_recentFiles.Add(m_document.FilePath());
+    UpdateRecentFilesMenu();
     m_renderer.SetDocument(&m_document);
     UpdateScrollBars();
     UpdateChrome();
@@ -486,9 +544,23 @@ void AppWindow::ShowOpenFileDialog() {
 }
 
 void AppWindow::HandleCommand(WORD commandId) {
+    if (commandId >= IDM_FILE_RECENT_BASE && commandId <= IDM_FILE_RECENT_END) {
+        const size_t idx = static_cast<size_t>(commandId - IDM_FILE_RECENT_BASE);
+        const auto& items = m_recentFiles.Items();
+        if (idx < items.size()) {
+            const std::wstring path = items[idx];
+            OpenDocument(path);
+        }
+        return;
+    }
+
     switch (commandId) {
     case IDM_FILE_OPEN:
         ShowOpenFileDialog();
+        break;
+    case IDM_FILE_RECENT_CLEAR:
+        m_recentFiles.Clear();
+        UpdateRecentFilesMenu();
         break;
     case IDM_FILE_CLOSE:
         if (m_document.IsOpen()) {

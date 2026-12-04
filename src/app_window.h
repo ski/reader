@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pdf_document.h"
+#include "recent_files.h"
 #include "renderer.h"
 
 #include <memory>
@@ -48,6 +49,7 @@ private:
     LRESULT HandleViewportMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 
     void CreateMenusAndAccelerators();
+    void UpdateRecentFilesMenu();
     void LayoutChildren();
     void UpdateThemeFromSystem();
     void UpdateScrollBars();
@@ -69,6 +71,7 @@ private:
     HWND m_statusHwnd = nullptr;
 
     UniqueMenu m_menuBar;
+    HMENU m_recentMenu = nullptr;
     UniqueAccel m_accel;
 
     uint32_t m_dpi = 96;
@@ -76,6 +79,7 @@ private:
     int m_wheelAccumX = 0;
     bool m_updatingScrollBars = false;
 
+    RecentFilesStore m_recentFiles;
     PdfDocumentWrapper m_document;
     Renderer m_renderer;
 };

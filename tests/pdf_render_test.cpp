@@ -1,4 +1,5 @@
 #include "pdf_document.h"
+#include "recent_files.h"
 #include "renderer.h"
 
 #include <cmath>
@@ -231,7 +232,38 @@ int main() {
     ASSERT_TRUE(renderer.CacheMemoryBytes() <= reader::Renderer::kMaxCacheMemoryBytes,
                 "LRU cache memory must not exceed kMaxCacheMemoryBytes");
 
-    std::cout << "All pdf_render_test assertions passed. Page1 nonWhite="
-              << stats1.nonWhitePixels << ", CacheEntries=" << renderer.CacheEntryCount() << "\n";
+    // 6. RecentFilesStore persistence, deduplication, max-entries cap, and Clear()
+    {
+        const std::wstring testSubKey = L"Software\\NativePdfViewerTest_" + std::to_wstring(pid) + L"\\RecentFiles";
+        struct RegCleanup {
+            std::wstring key;
+            ~RegCleanup() {
+                const auto pos = key.find_last_of(L'\\');
+                const std::wstring root = (pos != std::wstring::npos) ? key.substr(0, pos) : key;
+                RegDeleteTreeW(HKEY_CURRENT_USER, root.c_str());
+            }
+        } regCleanup{ testSubKey };
+
+        reader::RecentFilesStore store(testSubKey, 3);
+        store.Add(L"C:\\docs\\alpha.pdf");
+        store.Add(L"C:\\docs\\beta.pdf");
+        store.Add(L"C:\\docs\\gamma.pdf");
+        store.Add(L"c:\\docs\\ALPHA.PDF"); // case-insensitive move-to-front
+        store.Add(L"C:\\docs\\delta.pdf"); // pushes out beta.pdf (cap=3)
+
+        reader::RecentFilesStore reloaded(testSubKey, 3);
+        reloaded.Load();
+        ASSERT_TRUE(reloaded.Items().size() == 3, "RecentFilesStore should cap at 3 entries");
+        ASSERT_TRUE(reloaded.Items()[0] == L"C:\\docs\\delta.pdf", "Most recent should be delta.pdf");
+        ASSERT_TRUE(reloaded.Items()[1] == L"c:\\docs\\ALPHA.PDF", "Second most recent should be ALPHA.PDF");
+        ASSERT_TRUE(reloaded.Items()[2] == L"C:\\docs\\gamma.pdf", "Third most recent should be gamma.pdf");
+
+        reloaded.Clear();
+        reader::RecentFilesStore afterClear(testSubKey, 3);
+        afterClear.Load();
+        ASSERT_TRUE(afterClear.Items().empty(), "RecentFilesStore should be empty after Clear()");
+    }
+
+    std::cout << "All pdf_render_test assertions passed. CacheEntries=" << renderer.CacheEntryCount() << "\n";
     return 0;
 }

@@ -10,6 +10,8 @@ enable_testing()
 add_library(pdf_viewer_core STATIC
     src/pdf_document.h
     src/pdf_document.cpp
+    src/recent_files.h
+    src/recent_files.cpp
     src/renderer.h
     src/renderer.cpp
 )
