@@ -77,6 +77,8 @@ private:
     void HandleMouseUp(int x, int y);
     void ShowSelectionContextMenu(int screenX, int screenY);
     void ApplyMarkToActiveSelection(MarkStyle style, MarkColor color);
+    void ExecuteFloatingAction(FloatingAction action);
+    bool PromptForMarkNote(std::wstring& inOutNote);
     void CopySelectedRegionToClipboard();
     void CopySelectedTextViaOcr();
     void SnapSelectionToWordsViaOcr();

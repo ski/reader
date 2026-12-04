@@ -410,6 +410,28 @@ int main() {
                     ocrData.text.find(L"Page") != std::wstring::npos ||
                     ocrData.text.find(L"PDF") != std::wstring::npos,
                     "OCR text should recognize words from Page 1");
+
+        // 11. Medium-style floating toolbar layout & hit-testing
+        renderer.Resize(1024, 768);
+        renderer.SetDocument(&doc);
+        renderer.SetSelectionDragging(false);
+        renderer.SetActiveSelection(reader::ActiveSelection{
+            true,
+            0,
+            reader::NormalizedRect{ 0.2f, 0.25f, 0.6f, 0.35f }
+        });
+        renderer.RebuildFloatingToolbarLayout();
+        ASSERT_TRUE(renderer.IsFloatingToolbarVisible(), "Floating toolbar should be visible for ActiveSelection");
+        const D2D1_RECT_F pill = renderer.FloatingToolbarRect();
+        ASSERT_TRUE(pill.right > pill.left && pill.bottom > pill.top, "Toolbar rect should have positive dimensions");
+        const float midY = (pill.top + pill.bottom) * 0.5f;
+        ASSERT_TRUE(renderer.HitTestFloatingToolbar(pill.left + 14.0f, midY) == reader::FloatingAction::HighlightYellow,
+                    "First button in floating toolbar should hit HighlightYellow");
+        ASSERT_TRUE(renderer.HitTestFloatingToolbar(0.0f, 0.0f) == reader::FloatingAction::None,
+                    "Point outside toolbar should hit FloatingAction::None");
+        renderer.ClearActiveSelection();
+        renderer.RebuildFloatingToolbarLayout();
+        ASSERT_TRUE(!renderer.IsFloatingToolbarVisible(), "Floating toolbar should hide after ClearActiveSelection");
     }
 
     std::cout << "All pdf_render_test assertions passed. CacheEntries=" << renderer.CacheEntryCount() << "\n";

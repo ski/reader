@@ -1104,6 +1104,14 @@ void AppWindow::HandleMouseDown(int x, int y) {
         return;
     }
 
+    const FloatingAction toolbarAction = m_renderer.HitTestFloatingToolbar(
+        static_cast<float>(x),
+        static_cast<float>(y));
+    if (toolbarAction != FloatingAction::None) {
+        ExecuteFloatingAction(toolbarAction);
+        return;
+    }
+
     uint32_t pageIdx = 0;
     float normX = 0.0f;
     float normY = 0.0f;
@@ -1124,6 +1132,7 @@ void AppWindow::HandleMouseDown(int x, int y) {
     m_renderer.SetSelectedMarkId(m_selectedMarkId);
 
     m_isDraggingSelection = true;
+    m_renderer.SetSelectionDragging(true);
     m_dragPageIndex = pageIdx;
     m_dragStartNormX = normX;
     m_dragStartNormY = normY;
@@ -1138,6 +1147,16 @@ void AppWindow::HandleMouseDown(int x, int y) {
 
 void AppWindow::HandleMouseMove(int x, int y) {
     if (!m_isDraggingSelection) {
+        const bool hoverChanged = m_renderer.UpdateFloatingToolbarHover(
+            static_cast<float>(x),
+            static_cast<float>(y));
+        const bool onToolbar = m_renderer.HitTestFloatingToolbar(
+            static_cast<float>(x),
+            static_cast<float>(y)) != FloatingAction::None;
+        SetCursor(LoadCursorW(nullptr, onToolbar ? IDC_HAND : IDC_ARROW));
+        if (hoverChanged) {
+            InvalidateViewport();
+        }
         return;
     }
 
@@ -1167,6 +1186,7 @@ void AppWindow::HandleMouseUp(int x, int y) {
 
     ReleaseCapture();
     m_isDraggingSelection = false;
+    m_renderer.SetSelectionDragging(false);
 
     float normX = 0.0f;
     float normY = 0.0f;
@@ -1194,11 +1214,9 @@ void AppWindow::HandleMouseUp(int x, int y) {
 
     m_selectedMarkId.reset();
     m_renderer.SetSelectedMarkId(std::nullopt);
+    UpdateMarksMenu();
+    UpdateChrome();
     InvalidateViewport();
-
-    POINT screenPt{ x, y };
-    ClientToScreen(m_viewportHwnd, &screenPt);
-    ShowSelectionContextMenu(screenPt.x, screenPt.y);
 }
 
 void AppWindow::ShowSelectionContextMenu(int screenX, int screenY) {
@@ -1266,6 +1284,239 @@ void AppWindow::ApplyMarkToActiveSelection(MarkStyle style, MarkColor color) {
     UpdateMarksMenu();
     UpdateChrome();
     InvalidateViewport();
+}
+
+void AppWindow::ExecuteFloatingAction(FloatingAction action) {
+    const bool hasSel = m_renderer.GetActiveSelection().hasSelection;
+
+    auto applyOrEditColor = [&](MarkColor color) {
+        if (hasSel) {
+            ApplyMarkToActiveSelection(MarkStyle::Highlight, color);
+        } else if (m_selectedMarkId && m_annotations.UpdateMarkColor(*m_selectedMarkId, color)) {
+            SaveAnnotationsForCurrentDocument();
+            UpdateChrome();
+            InvalidateViewport();
+        }
+    };
+
+    switch (action) {
+    case FloatingAction::HighlightYellow:
+        applyOrEditColor(MarkColor{ 255, 235, 59 });
+        break;
+    case FloatingAction::HighlightGreen:
+        applyOrEditColor(MarkColor{ 102, 187, 106 });
+        break;
+    case FloatingAction::HighlightBlue:
+        applyOrEditColor(MarkColor{ 66, 165, 245 });
+        break;
+    case FloatingAction::HighlightPink:
+        applyOrEditColor(MarkColor{ 236, 64, 122 });
+        break;
+    case FloatingAction::Underline:
+        if (hasSel) {
+            ApplyMarkToActiveSelection(MarkStyle::Underline, MarkColor{ 229, 57, 53 });
+        } else if (m_selectedMarkId && m_annotations.UpdateMarkStyle(*m_selectedMarkId, MarkStyle::Underline)) {
+            SaveAnnotationsForCurrentDocument();
+            UpdateMarksMenu();
+            UpdateChrome();
+            InvalidateViewport();
+        }
+        break;
+    case FloatingAction::Box:
+        if (hasSel) {
+            ApplyMarkToActiveSelection(MarkStyle::Box, MarkColor{ 30, 136, 229 });
+        } else if (m_selectedMarkId && m_annotations.UpdateMarkStyle(*m_selectedMarkId, MarkStyle::Box)) {
+            SaveAnnotationsForCurrentDocument();
+            UpdateMarksMenu();
+            UpdateChrome();
+            InvalidateViewport();
+        }
+        break;
+    case FloatingAction::AddNote: {
+        if (hasSel) {
+            ApplyMarkToActiveSelection(MarkStyle::Highlight, MarkColor{ 255, 235, 59 });
+        }
+        if (m_selectedMarkId) {
+            const PageMark* mark = m_annotations.FindMark(*m_selectedMarkId);
+            std::wstring noteText = mark ? mark->note : L"";
+            if (PromptForMarkNote(noteText)) {
+                m_annotations.UpdateMarkNote(*m_selectedMarkId, noteText);
+                SaveAnnotationsForCurrentDocument();
+                UpdateMarksMenu();
+                UpdateChrome();
+                InvalidateViewport();
+            }
+        }
+        break;
+    }
+    case FloatingAction::CopyImage:
+        CopySelectedRegionToClipboard();
+        break;
+    case FloatingAction::CopyText:
+        CopySelectedTextViaOcr();
+        break;
+    case FloatingAction::DeleteMark:
+        HandleCommand(IDM_MARK_DELETE);
+        break;
+    default:
+        break;
+    }
+}
+
+bool AppWindow::PromptForMarkNote(std::wstring& inOutNote) {
+    struct DialogState {
+        bool accepted = false;
+        bool done = false;
+        std::wstring text;
+        HWND editHwnd = nullptr;
+    } state{ false, false, inOutNote, nullptr };
+
+    static constexpr wchar_t kNoteDlgClass[] = L"NativePdfViewerNoteDialog";
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+        auto* st = reinterpret_cast<DialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (msg == WM_NCCREATE) {
+            const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+            st = static_cast<DialogState*>(cs->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+        }
+        switch (msg) {
+        case WM_COMMAND: {
+            const WORD id = LOWORD(wParam);
+            if (id == IDOK && st) {
+                const int len = GetWindowTextLengthW(st->editHwnd);
+                std::wstring buf(static_cast<size_t>(std::max(0, len)) + 1, L'\0');
+                if (len > 0) {
+                    GetWindowTextW(st->editHwnd, buf.data(), len + 1);
+                }
+                buf.resize(static_cast<size_t>(std::max(0, len)));
+                st->text = std::move(buf);
+                st->accepted = true;
+                st->done = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (id == IDCANCEL && st) {
+                st->done = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (st) {
+                st->done = true;
+            }
+            DestroyWindow(hwnd);
+            return 0;
+        default:
+            break;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    };
+    wc.hInstance = m_instance;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = kNoteDlgClass;
+    RegisterClassExW(&wc);
+
+    RECT parentRc{};
+    GetWindowRect(m_frameHwnd, &parentRc);
+    const int dlgW = ScaleDip(380, m_dpi);
+    const int dlgH = ScaleDip(220, m_dpi);
+    const int dlgX = parentRc.left + ((parentRc.right - parentRc.left) - dlgW) / 2;
+    const int dlgY = parentRc.top + ((parentRc.bottom - parentRc.top) - dlgH) / 2;
+
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        kNoteDlgClass,
+        L"Sticky Note",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        dlgX,
+        dlgY,
+        dlgW,
+        dlgH,
+        m_frameHwnd,
+        nullptr,
+        m_instance,
+        &state);
+    if (!dlg) {
+        return false;
+    }
+
+    const int pad = ScaleDip(12, m_dpi);
+    const int btnW = ScaleDip(80, m_dpi);
+    const int btnH = ScaleDip(28, m_dpi);
+    RECT clientRc{};
+    GetClientRect(dlg, &clientRc);
+    const int cw = clientRc.right - clientRc.left;
+    const int ch = clientRc.bottom - clientRc.top;
+
+    state.editHwnd = CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        L"EDIT",
+        inOutNote.c_str(),
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+        pad,
+        pad,
+        cw - 2 * pad,
+        ch - 3 * pad - btnH,
+        dlg,
+        nullptr,
+        m_instance,
+        nullptr);
+
+    CreateWindowExW(
+        0,
+        L"BUTTON",
+        L"Save",
+        WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+        cw - 2 * pad - 2 * btnW,
+        ch - pad - btnH,
+        btnW,
+        btnH,
+        dlg,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)),
+        m_instance,
+        nullptr);
+
+    CreateWindowExW(
+        0,
+        L"BUTTON",
+        L"Cancel",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        cw - pad - btnW,
+        ch - pad - btnH,
+        btnW,
+        btnH,
+        dlg,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)),
+        m_instance,
+        nullptr);
+
+    EnableWindow(m_frameHwnd, FALSE);
+    SetFocus(state.editHwnd);
+
+    MSG msg{};
+    while (!state.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            SendMessageW(dlg, WM_CLOSE, 0, 0);
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    EnableWindow(m_frameHwnd, TRUE);
+    SetForegroundWindow(m_frameHwnd);
+    SetFocus(m_viewportHwnd);
+
+    if (state.accepted) {
+        inOutNote = std::move(state.text);
+        return true;
+    }
+    return false;
 }
 
 void AppWindow::CopySelectedRegionToClipboard() {

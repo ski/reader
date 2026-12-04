@@ -209,7 +209,12 @@ HRESULT Renderer::CreateBrushesAndTextFormat() {
     m_markBrush = nullptr;
     m_selectionFillBrush = nullptr;
     m_selectionBorderBrush = nullptr;
+    m_toolbarBgBrush = nullptr;
+    m_toolbarBorderBrush = nullptr;
+    m_toolbarHoverBrush = nullptr;
+    m_toolbarTextBrush = nullptr;
     m_emptyTextFormat = nullptr;
+    m_toolbarTextFormat = nullptr;
 
     HRESULT hr = m_d2dContext->CreateSolidColorBrush(ShadowColor(m_darkTheme), m_shadowBrush.put());
     if (FAILED(hr)) return hr;
@@ -232,6 +237,26 @@ HRESULT Renderer::CreateBrushesAndTextFormat() {
     hr = m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.12f, 0.53f, 0.90f, 0.92f), m_selectionBorderBrush.put());
     if (FAILED(hr)) return hr;
 
+    hr = m_d2dContext->CreateSolidColorBrush(
+        m_darkTheme ? D2D1::ColorF(0x2D2D30) : D2D1::ColorF(0xFFFFFF),
+        m_toolbarBgBrush.put());
+    if (FAILED(hr)) return hr;
+
+    hr = m_d2dContext->CreateSolidColorBrush(
+        m_darkTheme ? D2D1::ColorF(0x4A4A4F) : D2D1::ColorF(0xD0D0D0),
+        m_toolbarBorderBrush.put());
+    if (FAILED(hr)) return hr;
+
+    hr = m_d2dContext->CreateSolidColorBrush(
+        m_darkTheme ? D2D1::ColorF(0x3E3E42) : D2D1::ColorF(0xEDEDED),
+        m_toolbarHoverBrush.put());
+    if (FAILED(hr)) return hr;
+
+    hr = m_d2dContext->CreateSolidColorBrush(
+        m_darkTheme ? D2D1::ColorF(0xF0F0F0) : D2D1::ColorF(0x222222),
+        m_toolbarTextBrush.put());
+    if (FAILED(hr)) return hr;
+
     hr = m_dwriteFactory->CreateTextFormat(
         L"Segoe UI",
         nullptr,
@@ -245,6 +270,20 @@ HRESULT Renderer::CreateBrushesAndTextFormat() {
 
     m_emptyTextFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     m_emptyTextFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    hr = m_dwriteFactory->CreateTextFormat(
+        L"Segoe UI",
+        nullptr,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        12.0f,
+        L"",
+        m_toolbarTextFormat.put());
+    if (FAILED(hr)) return hr;
+
+    m_toolbarTextFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    m_toolbarTextFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     return S_OK;
 }
 
@@ -332,7 +371,12 @@ void Renderer::ReleaseDeviceResources() noexcept {
         m_pageContext->SetTarget(nullptr);
     }
 
+    m_toolbarTextFormat = nullptr;
     m_emptyTextFormat = nullptr;
+    m_toolbarTextBrush = nullptr;
+    m_toolbarHoverBrush = nullptr;
+    m_toolbarBorderBrush = nullptr;
+    m_toolbarBgBrush = nullptr;
     m_selectionBorderBrush = nullptr;
     m_selectionFillBrush = nullptr;
     m_markBrush = nullptr;
@@ -423,6 +467,10 @@ void Renderer::SetDarkTheme(bool dark) {
     if (m_shadowBrush) m_shadowBrush->SetColor(ShadowColor(m_darkTheme));
     if (m_borderBrush) m_borderBrush->SetColor(BorderColor(m_darkTheme));
     if (m_emptyTextBrush) m_emptyTextBrush->SetColor(EmptyTextColor(m_darkTheme));
+    if (m_toolbarBgBrush) m_toolbarBgBrush->SetColor(m_darkTheme ? D2D1::ColorF(0x2D2D30) : D2D1::ColorF(0xFFFFFF));
+    if (m_toolbarBorderBrush) m_toolbarBorderBrush->SetColor(m_darkTheme ? D2D1::ColorF(0x4A4A4F) : D2D1::ColorF(0xD0D0D0));
+    if (m_toolbarHoverBrush) m_toolbarHoverBrush->SetColor(m_darkTheme ? D2D1::ColorF(0x3E3E42) : D2D1::ColorF(0xEDEDED));
+    if (m_toolbarTextBrush) m_toolbarTextBrush->SetColor(m_darkTheme ? D2D1::ColorF(0xF0F0F0) : D2D1::ColorF(0x222222));
 }
 
 void Renderer::SetDocument(const PdfDocumentWrapper* document) {
@@ -714,6 +762,136 @@ bool Renderer::PageNormalizedToViewportRect(
     return true;
 }
 
+void Renderer::RebuildFloatingToolbarLayout() {
+    m_toolbarVisible = false;
+    m_toolbarButtons.clear();
+
+    if (m_isDraggingSelection || !m_document || !m_document->IsOpen()) {
+        return;
+    }
+
+    uint32_t targetPage = 0;
+    NormalizedRect targetNorm{};
+    bool forSelectedMark = false;
+
+    if (m_activeSelection.hasSelection) {
+        targetPage = m_activeSelection.pageIndex;
+        targetNorm = m_activeSelection.rect;
+    } else if (m_selectedMarkId && m_annotations) {
+        const PageMark* m = m_annotations->FindMark(*m_selectedMarkId);
+        if (!m) {
+            return;
+        }
+        targetPage = m->pageIndex;
+        targetNorm = m->rect;
+        forSelectedMark = true;
+    } else {
+        return;
+    }
+
+    D2D1_RECT_F anchorRect{};
+    if (!PageNormalizedToViewportRect(targetPage, targetNorm, anchorRect)) {
+        return;
+    }
+
+    const float scale = DpiScale();
+    const float padX = std::round(8.0f * scale);
+    const float padY = std::round(5.0f * scale);
+    const float dotW = std::round(22.0f * scale);
+    const float btnH = std::round(26.0f * scale);
+    const float gap = std::round(4.0f * scale);
+    const float textBtnW = std::round(34.0f * scale);
+
+    struct Spec {
+        FloatingAction action;
+        bool isDot;
+        MarkColor color;
+        const wchar_t* label;
+        float width;
+    };
+
+    std::vector<Spec> specs;
+    specs.push_back(Spec{ FloatingAction::HighlightYellow, true, MarkColor{ 255, 235, 59 }, L"", dotW });
+    specs.push_back(Spec{ FloatingAction::HighlightGreen, true, MarkColor{ 102, 187, 106 }, L"", dotW });
+    specs.push_back(Spec{ FloatingAction::HighlightBlue, true, MarkColor{ 66, 165, 245 }, L"", dotW });
+    specs.push_back(Spec{ FloatingAction::HighlightPink, true, MarkColor{ 236, 64, 122 }, L"", dotW });
+    specs.push_back(Spec{ FloatingAction::Underline, false, {}, L"U", std::round(26.0f * scale) });
+    specs.push_back(Spec{ FloatingAction::Box, false, {}, L"Box", textBtnW });
+    specs.push_back(Spec{ FloatingAction::AddNote, false, {}, L"Note", std::round(38.0f * scale) });
+    specs.push_back(Spec{ FloatingAction::CopyImage, false, {}, L"Img", textBtnW });
+    specs.push_back(Spec{ FloatingAction::CopyText, false, {}, L"Txt", textBtnW });
+    if (forSelectedMark) {
+        specs.push_back(Spec{ FloatingAction::DeleteMark, false, {}, L"Del", textBtnW });
+    }
+
+    float contentW = 0.0f;
+    for (size_t i = 0; i < specs.size(); ++i) {
+        contentW += specs[i].width;
+        if (i + 1 < specs.size()) {
+            contentW += gap;
+        }
+    }
+
+    const float pillW = contentW + 2.0f * padX;
+    const float pillH = btnH + 2.0f * padY;
+    const float margin = std::round(8.0f * scale);
+
+    float pillX = ((anchorRect.left + anchorRect.right) * 0.5f) - (pillW * 0.5f);
+    pillX = std::clamp(
+        pillX,
+        margin,
+        std::max(margin, static_cast<float>(m_viewportWidthPx) - pillW - margin));
+
+    float pillY = anchorRect.top - pillH - margin;
+    if (pillY < margin) {
+        pillY = anchorRect.bottom + margin;
+    }
+    pillY = std::clamp(
+        pillY,
+        margin,
+        std::max(margin, static_cast<float>(m_viewportHeightPx) - pillH - margin));
+
+    m_toolbarRect = D2D1::RectF(pillX, pillY, pillX + pillW, pillY + pillH);
+    m_toolbarButtons.reserve(specs.size());
+
+    float curX = pillX + padX;
+    const float btnY = pillY + padY;
+    for (const auto& s : specs) {
+        m_toolbarButtons.push_back(FloatingButton{
+            D2D1::RectF(curX, btnY, curX + s.width, btnY + btnH),
+            s.action,
+            s.isDot,
+            s.color,
+            s.label
+        });
+        curX += s.width + gap;
+    }
+
+    m_toolbarVisible = true;
+}
+
+FloatingAction Renderer::HitTestFloatingToolbar(float viewportXPx, float viewportYPx) const noexcept {
+    if (!m_toolbarVisible) {
+        return FloatingAction::None;
+    }
+    for (const auto& b : m_toolbarButtons) {
+        if (viewportXPx >= b.rect.left && viewportXPx <= b.rect.right &&
+            viewportYPx >= b.rect.top && viewportYPx <= b.rect.bottom) {
+            return b.action;
+        }
+    }
+    return FloatingAction::None;
+}
+
+bool Renderer::UpdateFloatingToolbarHover(float viewportXPx, float viewportYPx) noexcept {
+    const FloatingAction next = HitTestFloatingToolbar(viewportXPx, viewportYPx);
+    if (next == m_hoveredToolbarAction) {
+        return false;
+    }
+    m_hoveredToolbarAction = next;
+    return true;
+}
+
 void Renderer::ClearCache() noexcept {
     m_cacheMap.clear();
     m_cacheList.clear();
@@ -970,6 +1148,58 @@ HRESULT Renderer::Render() {
 
                 if (m_borderBrush) {
                     m_d2dContext->DrawRectangle(pageRect, m_borderBrush.get(), 1.0f);
+                }
+            }
+
+            RebuildFloatingToolbarLayout();
+            if (m_toolbarVisible && m_toolbarBgBrush && m_toolbarBorderBrush) {
+                const float scale = DpiScale();
+                const float radius = std::round(8.0f * scale);
+                const float shadowOff = std::round(2.0f * scale);
+                if (m_shadowBrush) {
+                    const D2D1_ROUNDED_RECT shadowPill = D2D1::RoundedRect(
+                        D2D1::RectF(
+                            m_toolbarRect.left + shadowOff,
+                            m_toolbarRect.top + shadowOff,
+                            m_toolbarRect.right + shadowOff,
+                            m_toolbarRect.bottom + shadowOff),
+                        radius,
+                        radius);
+                    m_d2dContext->FillRoundedRectangle(shadowPill, m_shadowBrush.get());
+                }
+
+                const D2D1_ROUNDED_RECT pill = D2D1::RoundedRect(m_toolbarRect, radius, radius);
+                m_d2dContext->FillRoundedRectangle(pill, m_toolbarBgBrush.get());
+                m_d2dContext->DrawRoundedRectangle(pill, m_toolbarBorderBrush.get(), 1.0f);
+
+                for (const auto& btn : m_toolbarButtons) {
+                    if (btn.action == m_hoveredToolbarAction && m_toolbarHoverBrush) {
+                        const D2D1_ROUNDED_RECT hRect = D2D1::RoundedRect(
+                            btn.rect,
+                            std::round(5.0f * scale),
+                            std::round(5.0f * scale));
+                        m_d2dContext->FillRoundedRectangle(hRect, m_toolbarHoverBrush.get());
+                    }
+
+                    if (btn.isColorDot && m_markBrush) {
+                        const float cx = (btn.rect.left + btn.rect.right) * 0.5f;
+                        const float cy = (btn.rect.top + btn.rect.bottom) * 0.5f;
+                        const float r = std::round(6.5f * scale);
+                        m_markBrush->SetColor(D2D1::ColorF(
+                            static_cast<float>(btn.dotColor.r) / 255.0f,
+                            static_cast<float>(btn.dotColor.g) / 255.0f,
+                            static_cast<float>(btn.dotColor.b) / 255.0f,
+                            1.0f));
+                        m_d2dContext->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), m_markBrush.get());
+                        m_d2dContext->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), m_toolbarBorderBrush.get(), 1.0f);
+                    } else if (m_toolbarTextFormat && m_toolbarTextBrush) {
+                        m_d2dContext->DrawTextW(
+                            btn.label,
+                            static_cast<UINT32>(wcslen(btn.label)),
+                            m_toolbarTextFormat.get(),
+                            btn.rect,
+                            m_toolbarTextBrush.get());
+                    }
                 }
             }
         }

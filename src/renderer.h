@@ -48,6 +48,20 @@ struct ActiveSelection {
     NormalizedRect rect;
 };
 
+enum class FloatingAction {
+    None,
+    HighlightYellow,
+    HighlightGreen,
+    HighlightBlue,
+    HighlightPink,
+    Underline,
+    Box,
+    AddNote,
+    CopyImage,
+    CopyText,
+    DeleteMark
+};
+
 struct RegionContextPayload {
     std::wstring filePath;
     uint32_t pageIndex = 0;
@@ -106,6 +120,13 @@ public:
     void SetActiveSelection(const ActiveSelection& selection) noexcept;
     void ClearActiveSelection() noexcept;
     const ActiveSelection& GetActiveSelection() const noexcept { return m_activeSelection; }
+    void SetSelectionDragging(bool dragging) noexcept { m_isDraggingSelection = dragging; }
+
+    void RebuildFloatingToolbarLayout();
+    bool IsFloatingToolbarVisible() const noexcept { return m_toolbarVisible; }
+    D2D1_RECT_F FloatingToolbarRect() const noexcept { return m_toolbarRect; }
+    FloatingAction HitTestFloatingToolbar(float viewportXPx, float viewportYPx) const noexcept;
+    bool UpdateFloatingToolbarHover(float viewportXPx, float viewportYPx) noexcept;
 
     bool ViewportPointToPageNormalized(
         float viewportXPx,
@@ -241,12 +262,30 @@ private:
     winrt::com_ptr<ID2D1SolidColorBrush> m_markBrush;
     winrt::com_ptr<ID2D1SolidColorBrush> m_selectionFillBrush;
     winrt::com_ptr<ID2D1SolidColorBrush> m_selectionBorderBrush;
+    winrt::com_ptr<ID2D1SolidColorBrush> m_toolbarBgBrush;
+    winrt::com_ptr<ID2D1SolidColorBrush> m_toolbarBorderBrush;
+    winrt::com_ptr<ID2D1SolidColorBrush> m_toolbarHoverBrush;
+    winrt::com_ptr<ID2D1SolidColorBrush> m_toolbarTextBrush;
     winrt::com_ptr<IDWriteFactory> m_dwriteFactory;
     winrt::com_ptr<IDWriteTextFormat> m_emptyTextFormat;
+    winrt::com_ptr<IDWriteTextFormat> m_toolbarTextFormat;
+
+    struct FloatingButton {
+        D2D1_RECT_F rect{};
+        FloatingAction action = FloatingAction::None;
+        bool isColorDot = false;
+        MarkColor dotColor{};
+        const wchar_t* label = L"";
+    };
 
     const AnnotationStore* m_annotations = nullptr;
     std::optional<uint64_t> m_selectedMarkId;
     ActiveSelection m_activeSelection;
+    bool m_isDraggingSelection = false;
+    bool m_toolbarVisible = false;
+    D2D1_RECT_F m_toolbarRect{};
+    std::vector<FloatingButton> m_toolbarButtons;
+    FloatingAction m_hoveredToolbarAction = FloatingAction::None;
 
     PdfNativeRenderer m_pdfRenderer;
 
