@@ -1,10 +1,12 @@
 #pragma once
 
+#include "annotations.h"
 #include "pdf_document.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <list>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -38,6 +40,12 @@ struct PageLayoutRect {
     float y = 0.0f;
     float width = 0.0f;
     float height = 0.0f;
+};
+
+struct ActiveSelection {
+    bool hasSelection = false;
+    uint32_t pageIndex = 0;
+    NormalizedRect rect;
 };
 
 class Renderer {
@@ -82,6 +90,29 @@ public:
     void ScrollToPage(uint32_t pageIndex);
     uint32_t CurrentPageIndex() const noexcept;
     ScrollMetrics GetScrollMetrics() const noexcept;
+
+    void SetAnnotations(const AnnotationStore* store) noexcept { m_annotations = store; }
+    void SetSelectedMarkId(std::optional<uint64_t> markId) noexcept { m_selectedMarkId = markId; }
+    void SetActiveSelection(const ActiveSelection& selection) noexcept;
+    void ClearActiveSelection() noexcept;
+    const ActiveSelection& GetActiveSelection() const noexcept { return m_activeSelection; }
+
+    bool ViewportPointToPageNormalized(
+        float viewportXPx,
+        float viewportYPx,
+        uint32_t& outPageIndex,
+        float& outNormX,
+        float& outNormY) const noexcept;
+    bool ViewportPointToPageNormalizedClamped(
+        float viewportXPx,
+        float viewportYPx,
+        uint32_t pageIndex,
+        float& outNormX,
+        float& outNormY) const noexcept;
+    bool PageNormalizedToViewportRect(
+        uint32_t pageIndex,
+        const NormalizedRect& nr,
+        D2D1_RECT_F& outRect) const noexcept;
 
     HRESULT Render();
 
@@ -183,8 +214,15 @@ private:
     winrt::com_ptr<ID2D1SolidColorBrush> m_borderBrush;
     winrt::com_ptr<ID2D1SolidColorBrush> m_placeholderBrush;
     winrt::com_ptr<ID2D1SolidColorBrush> m_emptyTextBrush;
+    winrt::com_ptr<ID2D1SolidColorBrush> m_markBrush;
+    winrt::com_ptr<ID2D1SolidColorBrush> m_selectionFillBrush;
+    winrt::com_ptr<ID2D1SolidColorBrush> m_selectionBorderBrush;
     winrt::com_ptr<IDWriteFactory> m_dwriteFactory;
     winrt::com_ptr<IDWriteTextFormat> m_emptyTextFormat;
+
+    const AnnotationStore* m_annotations = nullptr;
+    std::optional<uint64_t> m_selectedMarkId;
+    ActiveSelection m_activeSelection;
 
     PdfNativeRenderer m_pdfRenderer;
 

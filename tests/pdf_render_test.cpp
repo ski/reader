@@ -1,3 +1,4 @@
+#include "annotations.h"
 #include "pdf_document.h"
 #include "recent_files.h"
 #include "renderer.h"
@@ -299,6 +300,46 @@ int main() {
         ASSERT_TRUE(reloaded.LoadLastActiveDocument() == docPath, "LastActiveDocument should persist");
         store.SaveLastActiveDocument(L"");
         ASSERT_TRUE(reloaded.LoadLastActiveDocument().empty(), "Clearing LastActiveDocument should remove it");
+    }
+
+    // 8. AnnotationStore & NormalizedRect / ActiveSelection
+    {
+        reader::AnnotationStore annotations;
+        const auto id1 = annotations.AddMark(
+            0,
+            reader::NormalizedRect{ 0.6f, 0.4f, 0.2f, 0.1f }, // reversed coords should normalize
+            reader::MarkStyle::Highlight,
+            reader::MarkColor{ 255, 235, 59 });
+        const auto id2 = annotations.AddMark(
+            0,
+            reader::NormalizedRect{ 0.3f, 0.2f, 0.5f, 0.3f },
+            reader::MarkStyle::Box,
+            reader::MarkColor{ 30, 136, 229 });
+
+        ASSERT_TRUE(annotations.Marks().size() == 2, "Should have 2 marks");
+        ASSERT_TRUE(annotations.Marks()[0].rect.left < annotations.Marks()[0].rect.right, "NormalizedRect left < right");
+        ASSERT_TRUE(annotations.Marks()[0].rect.top < annotations.Marks()[0].rect.bottom, "NormalizedRect top < bottom");
+
+        // Topmost overlapping mark should win HitTest
+        const auto hit = annotations.HitTest(0, 0.35f, 0.25f);
+        ASSERT_TRUE(hit.has_value() && *hit == id2, "HitTest should return topmost overlapping mark id2");
+        ASSERT_TRUE(!annotations.HitTest(1, 0.35f, 0.25f).has_value(), "HitTest on page 1 should return nullopt");
+
+        ASSERT_TRUE(annotations.RemoveMark(id1), "RemoveMark(id1) should succeed");
+        ASSERT_TRUE(annotations.Marks().size() == 1, "Should have 1 mark after removal");
+        annotations.Clear();
+        ASSERT_TRUE(annotations.Marks().empty(), "Clear() should empty AnnotationStore");
+
+        renderer.SetDocument(&doc);
+        renderer.SetActiveSelection(reader::ActiveSelection{
+            true,
+            0,
+            reader::NormalizedRect{ 0.7f, 0.8f, 0.2f, 0.3f }
+        });
+        const auto sel = renderer.GetActiveSelection();
+        ASSERT_TRUE(sel.hasSelection && sel.rect.left < sel.rect.right, "Renderer ActiveSelection should normalize");
+        renderer.ClearActiveSelection();
+        ASSERT_TRUE(!renderer.GetActiveSelection().hasSelection, "ClearActiveSelection should clear");
     }
 
     std::cout << "All pdf_render_test assertions passed. CacheEntries=" << renderer.CacheEntryCount() << "\n";

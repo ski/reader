@@ -8,6 +8,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 enable_testing()
 
 add_library(pdf_viewer_core STATIC
+    src/annotations.h
+    src/annotations.cpp
     src/pdf_document.h
     src/pdf_document.cpp
     src/recent_files.h

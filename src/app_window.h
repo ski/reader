@@ -1,11 +1,13 @@
 #pragma once
 
+#include "annotations.h"
 #include "pdf_document.h"
 #include "recent_files.h"
 #include "renderer.h"
 #include "viewer_state.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include <windows.h>
@@ -67,6 +69,11 @@ private:
     void HandleKeyDown(WPARAM vk);
     void HandleMouseWheel(WPARAM wParam, LPARAM lParam, bool horizontal);
     void HandleScrollBar(int bar, WPARAM wParam);
+    void HandleMouseDown(int x, int y);
+    void HandleMouseMove(int x, int y);
+    void HandleMouseUp(int x, int y);
+    void ShowSelectionContextMenu(int screenX, int screenY);
+    void ApplyMarkToActiveSelection(MarkStyle style, MarkColor color);
 
     HINSTANCE m_instance = nullptr;
     HWND m_frameHwnd = nullptr;
@@ -81,9 +88,15 @@ private:
     int m_wheelAccumY = 0;
     int m_wheelAccumX = 0;
     bool m_updatingScrollBars = false;
+    bool m_isDraggingSelection = false;
+    uint32_t m_dragPageIndex = 0;
+    float m_dragStartNormX = 0.0f;
+    float m_dragStartNormY = 0.0f;
+    std::optional<uint64_t> m_selectedMarkId;
 
     RecentFilesStore m_recentFiles;
     ViewerStateStore m_stateStore;
+    AnnotationStore m_annotations;
     PdfDocumentWrapper m_document;
     Renderer m_renderer;
 };

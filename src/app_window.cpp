@@ -43,7 +43,16 @@ enum CommandId : WORD {
     IDM_NAV_FIRST = 3001,
     IDM_NAV_PREV = 3002,
     IDM_NAV_NEXT = 3003,
-    IDM_NAV_LAST = 3004
+    IDM_NAV_LAST = 3004,
+
+    IDM_MARK_HIGHLIGHT_YELLOW = 4001,
+    IDM_MARK_HIGHLIGHT_GREEN = 4002,
+    IDM_MARK_HIGHLIGHT_BLUE = 4003,
+    IDM_MARK_HIGHLIGHT_PINK = 4004,
+    IDM_MARK_UNDERLINE = 4005,
+    IDM_MARK_BOX = 4006,
+    IDM_MARK_CLEAR_SELECTION = 4007,
+    IDM_MARK_DELETE = 4008
 };
 
 struct CoTaskMemDeleter {
@@ -231,6 +240,7 @@ bool AppWindow::Create(HINSTANCE instance, int showCmd, const std::wstring& init
             m_renderer.SetZoomMode(savedZoom.mode);
         }
     }
+    m_renderer.SetAnnotations(&m_annotations);
     UpdateThemeFromSystem();
     UpdateScrollBars();
     UpdateChrome();
@@ -522,6 +532,9 @@ bool AppWindow::OpenDocument(const std::wstring& filePath) {
 
     SaveCurrentDocumentPosition();
     m_renderer.ClearDocument();
+    m_annotations.Clear();
+    m_selectedMarkId.reset();
+    m_isDraggingSelection = false;
     m_document = std::move(nextDoc);
     m_recentFiles.Add(m_document.FilePath());
     m_stateStore.SaveLastActiveDocument(m_document.FilePath());
@@ -545,6 +558,9 @@ void AppWindow::CloseDocument() {
     SaveCurrentDocumentPosition();
     m_stateStore.SaveLastActiveDocument(L"");
     m_renderer.ClearDocument();
+    m_annotations.Clear();
+    m_selectedMarkId.reset();
+    m_isDraggingSelection = false;
     m_document.Close();
     UpdateScrollBars();
     UpdateChrome();
@@ -695,6 +711,36 @@ void AppWindow::HandleCommand(WORD commandId) {
             InvalidateViewport();
         }
         break;
+    case IDM_MARK_HIGHLIGHT_YELLOW:
+        ApplyMarkToActiveSelection(MarkStyle::Highlight, MarkColor{ 255, 235, 59 });
+        break;
+    case IDM_MARK_HIGHLIGHT_GREEN:
+        ApplyMarkToActiveSelection(MarkStyle::Highlight, MarkColor{ 102, 187, 106 });
+        break;
+    case IDM_MARK_HIGHLIGHT_BLUE:
+        ApplyMarkToActiveSelection(MarkStyle::Highlight, MarkColor{ 66, 165, 245 });
+        break;
+    case IDM_MARK_HIGHLIGHT_PINK:
+        ApplyMarkToActiveSelection(MarkStyle::Highlight, MarkColor{ 236, 64, 122 });
+        break;
+    case IDM_MARK_UNDERLINE:
+        ApplyMarkToActiveSelection(MarkStyle::Underline, MarkColor{ 229, 57, 53 });
+        break;
+    case IDM_MARK_BOX:
+        ApplyMarkToActiveSelection(MarkStyle::Box, MarkColor{ 30, 136, 229 });
+        break;
+    case IDM_MARK_CLEAR_SELECTION:
+        m_renderer.ClearActiveSelection();
+        InvalidateViewport();
+        break;
+    case IDM_MARK_DELETE:
+        if (m_selectedMarkId) {
+            m_annotations.RemoveMark(*m_selectedMarkId);
+            m_selectedMarkId.reset();
+            m_renderer.SetSelectedMarkId(std::nullopt);
+            InvalidateViewport();
+        }
+        break;
     default:
         break;
     }
@@ -702,11 +748,23 @@ void AppWindow::HandleCommand(WORD commandId) {
 
 void AppWindow::HandleKeyDown(WPARAM vk) {
     if (vk == VK_ESCAPE) {
+        if (m_renderer.GetActiveSelection().hasSelection || m_selectedMarkId.has_value()) {
+            m_renderer.ClearActiveSelection();
+            m_selectedMarkId.reset();
+            m_renderer.SetSelectedMarkId(std::nullopt);
+            InvalidateViewport();
+            return;
+        }
         if (m_document.IsOpen()) {
             CloseDocument();
         } else {
             PostMessageW(m_frameHwnd, WM_CLOSE, 0, 0);
         }
+        return;
+    }
+
+    if (vk == VK_DELETE && m_selectedMarkId) {
+        HandleCommand(IDM_MARK_DELETE);
         return;
     }
 
@@ -852,6 +910,151 @@ void AppWindow::HandleScrollBar(int bar, WPARAM wParam) {
     InvalidateViewport();
 }
 
+void AppWindow::HandleMouseDown(int x, int y) {
+    SetFocus(m_viewportHwnd);
+    if (!m_document.IsOpen()) {
+        return;
+    }
+
+    uint32_t pageIdx = 0;
+    float normX = 0.0f;
+    float normY = 0.0f;
+    if (!m_renderer.ViewportPointToPageNormalized(
+            static_cast<float>(x),
+            static_cast<float>(y),
+            pageIdx,
+            normX,
+            normY)) {
+        m_renderer.ClearActiveSelection();
+        m_selectedMarkId.reset();
+        m_renderer.SetSelectedMarkId(std::nullopt);
+        InvalidateViewport();
+        return;
+    }
+
+    m_selectedMarkId = m_annotations.HitTest(pageIdx, normX, normY);
+    m_renderer.SetSelectedMarkId(m_selectedMarkId);
+
+    m_isDraggingSelection = true;
+    m_dragPageIndex = pageIdx;
+    m_dragStartNormX = normX;
+    m_dragStartNormY = normY;
+    m_renderer.SetActiveSelection(ActiveSelection{
+        true,
+        pageIdx,
+        NormalizedRect{ normX, normY, normX, normY }
+    });
+    SetCapture(m_viewportHwnd);
+    InvalidateViewport();
+}
+
+void AppWindow::HandleMouseMove(int x, int y) {
+    if (!m_isDraggingSelection) {
+        return;
+    }
+
+    float normX = 0.0f;
+    float normY = 0.0f;
+    if (!m_renderer.ViewportPointToPageNormalizedClamped(
+            static_cast<float>(x),
+            static_cast<float>(y),
+            m_dragPageIndex,
+            normX,
+            normY)) {
+        return;
+    }
+
+    m_renderer.SetActiveSelection(ActiveSelection{
+        true,
+        m_dragPageIndex,
+        NormalizedRect{ m_dragStartNormX, m_dragStartNormY, normX, normY }
+    });
+    InvalidateViewport();
+}
+
+void AppWindow::HandleMouseUp(int x, int y) {
+    if (!m_isDraggingSelection) {
+        return;
+    }
+
+    ReleaseCapture();
+    m_isDraggingSelection = false;
+
+    float normX = 0.0f;
+    float normY = 0.0f;
+    if (m_renderer.ViewportPointToPageNormalizedClamped(
+            static_cast<float>(x),
+            static_cast<float>(y),
+            m_dragPageIndex,
+            normX,
+            normY)) {
+        m_renderer.SetActiveSelection(ActiveSelection{
+            true,
+            m_dragPageIndex,
+            NormalizedRect{ m_dragStartNormX, m_dragStartNormY, normX, normY }
+        });
+    }
+
+    const auto sel = m_renderer.GetActiveSelection();
+    if (!sel.hasSelection || (sel.rect.Width() < 0.005f && sel.rect.Height() < 0.005f)) {
+        m_renderer.ClearActiveSelection();
+        InvalidateViewport();
+        return;
+    }
+
+    m_selectedMarkId.reset();
+    m_renderer.SetSelectedMarkId(std::nullopt);
+    InvalidateViewport();
+
+    POINT screenPt{ x, y };
+    ClientToScreen(m_viewportHwnd, &screenPt);
+    ShowSelectionContextMenu(screenPt.x, screenPt.y);
+}
+
+void AppWindow::ShowSelectionContextMenu(int screenX, int screenY) {
+    const bool hasSel = m_renderer.GetActiveSelection().hasSelection;
+    const bool hasMark = m_selectedMarkId.has_value();
+    if (!hasSel && !hasMark) {
+        return;
+    }
+
+    UniqueMenu popup(CreatePopupMenu());
+    if (hasSel) {
+        AppendMenuW(popup.get(), MF_STRING, IDM_MARK_HIGHLIGHT_YELLOW, L"Highlight (Yellow)");
+        AppendMenuW(popup.get(), MF_STRING, IDM_MARK_HIGHLIGHT_GREEN, L"Highlight (Green)");
+        AppendMenuW(popup.get(), MF_STRING, IDM_MARK_HIGHLIGHT_BLUE, L"Highlight (Blue)");
+        AppendMenuW(popup.get(), MF_STRING, IDM_MARK_HIGHLIGHT_PINK, L"Highlight (Pink)");
+        AppendMenuW(popup.get(), MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(popup.get(), MF_STRING, IDM_MARK_UNDERLINE, L"Underline");
+        AppendMenuW(popup.get(), MF_STRING, IDM_MARK_BOX, L"Box Outline");
+        AppendMenuW(popup.get(), MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(popup.get(), MF_STRING, IDM_MARK_CLEAR_SELECTION, L"Clear Selection");
+    } else if (hasMark) {
+        AppendMenuW(popup.get(), MF_STRING, IDM_MARK_DELETE, L"Delete Mark\tDel");
+    }
+
+    TrackPopupMenu(
+        popup.get(),
+        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
+        screenX,
+        screenY,
+        0,
+        m_frameHwnd,
+        nullptr);
+}
+
+void AppWindow::ApplyMarkToActiveSelection(MarkStyle style, MarkColor color) {
+    const auto sel = m_renderer.GetActiveSelection();
+    if (!sel.hasSelection) {
+        return;
+    }
+    const uint64_t id = m_annotations.AddMark(sel.pageIndex, sel.rect, style, color);
+    m_selectedMarkId = id;
+    m_renderer.SetSelectedMarkId(id);
+    m_renderer.ClearActiveSelection();
+    InvalidateViewport();
+}
+
 LRESULT CALLBACK AppWindow::FrameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     AppWindow* self = nullptr;
     if (msg == WM_NCCREATE) {
@@ -938,7 +1141,8 @@ LRESULT AppWindow::HandleFrameMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_SETTINGCHANGE:
         if (lParam != 0 && wcscmp(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0) {
-            UpdateThemeFromSystem();
+            m_renderer.SetAnnotations(&m_annotations);
+    UpdateThemeFromSystem();
         }
         return 0;
 
@@ -978,8 +1182,40 @@ LRESULT AppWindow::HandleViewportMessage(UINT msg, WPARAM wParam, LPARAM lParam)
     }
 
     case WM_LBUTTONDOWN:
-        SetFocus(m_viewportHwnd);
+        HandleMouseDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
         return 0;
+
+    case WM_MOUSEMOVE:
+        HandleMouseMove(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        return 0;
+
+    case WM_LBUTTONUP:
+        HandleMouseUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        return 0;
+
+    case WM_RBUTTONUP: {
+        const int x = GET_X_LPARAM(lParam);
+        const int y = GET_Y_LPARAM(lParam);
+        if (!m_renderer.GetActiveSelection().hasSelection && m_document.IsOpen()) {
+            uint32_t pageIdx = 0;
+            float normX = 0.0f;
+            float normY = 0.0f;
+            if (m_renderer.ViewportPointToPageNormalized(
+                    static_cast<float>(x),
+                    static_cast<float>(y),
+                    pageIdx,
+                    normX,
+                    normY)) {
+                m_selectedMarkId = m_annotations.HitTest(pageIdx, normX, normY);
+                m_renderer.SetSelectedMarkId(m_selectedMarkId);
+                InvalidateViewport();
+            }
+        }
+        POINT screenPt{ x, y };
+        ClientToScreen(m_viewportHwnd, &screenPt);
+        ShowSelectionContextMenu(screenPt.x, screenPt.y);
+        return 0;
+    }
 
     case WM_KEYDOWN:
         HandleKeyDown(wParam);

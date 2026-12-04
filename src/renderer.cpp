@@ -205,6 +205,9 @@ HRESULT Renderer::CreateBrushesAndTextFormat() {
     m_borderBrush = nullptr;
     m_placeholderBrush = nullptr;
     m_emptyTextBrush = nullptr;
+    m_markBrush = nullptr;
+    m_selectionFillBrush = nullptr;
+    m_selectionBorderBrush = nullptr;
     m_emptyTextFormat = nullptr;
 
     HRESULT hr = m_d2dContext->CreateSolidColorBrush(ShadowColor(m_darkTheme), m_shadowBrush.put());
@@ -217,6 +220,15 @@ HRESULT Renderer::CreateBrushesAndTextFormat() {
     if (FAILED(hr)) return hr;
 
     hr = m_d2dContext->CreateSolidColorBrush(EmptyTextColor(m_darkTheme), m_emptyTextBrush.put());
+    if (FAILED(hr)) return hr;
+
+    hr = m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(1.0f, 0.92f, 0.23f, 0.30f), m_markBrush.put());
+    if (FAILED(hr)) return hr;
+
+    hr = m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.12f, 0.53f, 0.90f, 0.18f), m_selectionFillBrush.put());
+    if (FAILED(hr)) return hr;
+
+    hr = m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.12f, 0.53f, 0.90f, 0.92f), m_selectionBorderBrush.put());
     if (FAILED(hr)) return hr;
 
     hr = m_dwriteFactory->CreateTextFormat(
@@ -320,6 +332,9 @@ void Renderer::ReleaseDeviceResources() noexcept {
     }
 
     m_emptyTextFormat = nullptr;
+    m_selectionBorderBrush = nullptr;
+    m_selectionFillBrush = nullptr;
+    m_markBrush = nullptr;
     m_emptyTextBrush = nullptr;
     m_placeholderBrush = nullptr;
     m_borderBrush = nullptr;
@@ -425,6 +440,8 @@ void Renderer::ClearDocument() {
     m_contentHeightPx = 0.0f;
     m_scrollX = 0.0f;
     m_scrollY = 0.0f;
+    ClearActiveSelection();
+    m_selectedMarkId.reset();
 }
 
 void Renderer::SetZoomMode(ZoomMode mode) {
@@ -623,6 +640,77 @@ ScrollMetrics Renderer::GetScrollMetrics() const noexcept {
         m_scrollX,
         m_scrollY
     };
+}
+
+void Renderer::SetActiveSelection(const ActiveSelection& selection) noexcept {
+    m_activeSelection = selection;
+    m_activeSelection.rect = m_activeSelection.rect.Normalized();
+}
+
+void Renderer::ClearActiveSelection() noexcept {
+    m_activeSelection = ActiveSelection{};
+}
+
+bool Renderer::ViewportPointToPageNormalized(
+    float viewportXPx,
+    float viewportYPx,
+    uint32_t& outPageIndex,
+    float& outNormX,
+    float& outNormY) const noexcept {
+    const float docX = viewportXPx + m_scrollX;
+    const float docY = viewportYPx + m_scrollY;
+
+    for (uint32_t i = 0; i < static_cast<uint32_t>(m_pageRects.size()); ++i) {
+        const auto& r = m_pageRects[i];
+        if (docX >= r.x && docX <= r.x + r.width &&
+            docY >= r.y && docY <= r.y + r.height &&
+            r.width > 0.0f && r.height > 0.0f) {
+            outPageIndex = i;
+            outNormX = std::clamp((docX - r.x) / r.width, 0.0f, 1.0f);
+            outNormY = std::clamp((docY - r.y) / r.height, 0.0f, 1.0f);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Renderer::ViewportPointToPageNormalizedClamped(
+    float viewportXPx,
+    float viewportYPx,
+    uint32_t pageIndex,
+    float& outNormX,
+    float& outNormY) const noexcept {
+    if (pageIndex >= m_pageRects.size()) {
+        return false;
+    }
+    const auto& r = m_pageRects[pageIndex];
+    if (r.width <= 0.0f || r.height <= 0.0f) {
+        return false;
+    }
+    const float docX = viewportXPx + m_scrollX;
+    const float docY = viewportYPx + m_scrollY;
+    outNormX = std::clamp((docX - r.x) / r.width, 0.0f, 1.0f);
+    outNormY = std::clamp((docY - r.y) / r.height, 0.0f, 1.0f);
+    return true;
+}
+
+bool Renderer::PageNormalizedToViewportRect(
+    uint32_t pageIndex,
+    const NormalizedRect& nr,
+    D2D1_RECT_F& outRect) const noexcept {
+    if (pageIndex >= m_pageRects.size()) {
+        return false;
+    }
+    const auto& r = m_pageRects[pageIndex];
+    const NormalizedRect n = nr.Normalized();
+    const float drawX = std::round(r.x - m_scrollX);
+    const float drawY = std::round(r.y - m_scrollY);
+    outRect = D2D1::RectF(
+        drawX + n.left * r.width,
+        drawY + n.top * r.height,
+        drawX + n.right * r.width,
+        drawY + n.bottom * r.height);
+    return true;
 }
 
 void Renderer::ClearCache() noexcept {
@@ -824,6 +912,58 @@ HRESULT Renderer::Render() {
                         const HRESULT recHr = RecreateDeviceAndSwapChain();
                         if (FAILED(recHr)) return recHr;
                         continue;
+                    }
+                }
+
+                if (m_annotations && m_markBrush) {
+                    const float strokeW = std::max(1.5f, 2.2f * DpiScale());
+                    for (const auto& mark : m_annotations->Marks()) {
+                        if (mark.pageIndex != i) {
+                            continue;
+                        }
+                        const D2D1_RECT_F mr = D2D1::RectF(
+                            drawX + mark.rect.left * drawW,
+                            drawY + mark.rect.top * drawH,
+                            drawX + mark.rect.right * drawW,
+                            drawY + mark.rect.bottom * drawH);
+                        const float cr = static_cast<float>(mark.color.r) / 255.0f;
+                        const float cg = static_cast<float>(mark.color.g) / 255.0f;
+                        const float cb = static_cast<float>(mark.color.b) / 255.0f;
+
+                        if (mark.style == MarkStyle::Highlight) {
+                            m_markBrush->SetColor(D2D1::ColorF(cr, cg, cb, 0.30f));
+                            m_d2dContext->FillRectangle(mr, m_markBrush.get());
+                        } else if (mark.style == MarkStyle::Underline) {
+                            m_markBrush->SetColor(D2D1::ColorF(cr, cg, cb, 0.92f));
+                            m_d2dContext->DrawLine(
+                                D2D1::Point2F(mr.left, mr.bottom),
+                                D2D1::Point2F(mr.right, mr.bottom),
+                                m_markBrush.get(),
+                                strokeW);
+                        } else if (mark.style == MarkStyle::Box) {
+                            m_markBrush->SetColor(D2D1::ColorF(cr, cg, cb, 0.08f));
+                            m_d2dContext->FillRectangle(mr, m_markBrush.get());
+                            m_markBrush->SetColor(D2D1::ColorF(cr, cg, cb, 0.92f));
+                            m_d2dContext->DrawRectangle(mr, m_markBrush.get(), strokeW);
+                        }
+
+                        if (m_selectedMarkId && *m_selectedMarkId == mark.id && m_selectionBorderBrush) {
+                            m_d2dContext->DrawRectangle(mr, m_selectionBorderBrush.get(), 1.5f);
+                        }
+                    }
+                }
+
+                if (m_activeSelection.hasSelection && m_activeSelection.pageIndex == i) {
+                    const D2D1_RECT_F sr = D2D1::RectF(
+                        drawX + m_activeSelection.rect.left * drawW,
+                        drawY + m_activeSelection.rect.top * drawH,
+                        drawX + m_activeSelection.rect.right * drawW,
+                        drawY + m_activeSelection.rect.bottom * drawH);
+                    if (m_selectionFillBrush) {
+                        m_d2dContext->FillRectangle(sr, m_selectionFillBrush.get());
+                    }
+                    if (m_selectionBorderBrush) {
+                        m_d2dContext->DrawRectangle(sr, m_selectionBorderBrush.get(), 1.5f);
                     }
                 }
 
