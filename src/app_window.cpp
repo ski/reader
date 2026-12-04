@@ -307,8 +307,7 @@ void AppWindow::UpdateRecentFilesMenu() {
         const std::filesystem::path p(items[i]);
         const std::wstring name = p.filename().wstring();
         const std::wstring label = L"&" + std::to_wstring(i + 1) + L" " +
-                                   EscapeMenuMnemonics(name.empty() ? items[i] : name) +
-                                   L"  (" + EscapeMenuMnemonics(items[i]) + L")";
+                                   EscapeMenuMnemonics(name.empty() ? items[i] : name);
         AppendMenuW(
             m_recentMenu,
             MF_STRING,
