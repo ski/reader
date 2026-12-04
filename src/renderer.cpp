@@ -214,7 +214,11 @@ HRESULT Renderer::CreateBrushesAndTextFormat() {
     m_toolbarHoverBrush = nullptr;
     m_toolbarTextBrush = nullptr;
     m_emptyTextFormat = nullptr;
+    m_noteEllipsisTrimming = nullptr;
+    m_noteTextFormat = nullptr;
     m_toolbarTextFormat = nullptr;
+    m_noteTextFormat = nullptr;
+    m_noteEllipsisTrimming = nullptr;
 
     HRESULT hr = m_d2dContext->CreateSolidColorBrush(ShadowColor(m_darkTheme), m_shadowBrush.put());
     if (FAILED(hr)) return hr;
@@ -284,6 +288,26 @@ HRESULT Renderer::CreateBrushesAndTextFormat() {
 
     m_toolbarTextFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     m_toolbarTextFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    hr = m_dwriteFactory->CreateTextFormat(
+        L"Segoe UI",
+        nullptr,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        11.5f,
+        L"",
+        m_noteTextFormat.put());
+    if (FAILED(hr)) return hr;
+
+    m_noteTextFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    m_noteTextFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    m_noteTextFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    if (SUCCEEDED(m_dwriteFactory->CreateEllipsisTrimmingSign(m_noteTextFormat.get(), m_noteEllipsisTrimming.put())) &&
+        m_noteEllipsisTrimming) {
+        DWRITE_TRIMMING trimming{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+        m_noteTextFormat->SetTrimming(&trimming, m_noteEllipsisTrimming.get());
+    }
     return S_OK;
 }
 
@@ -371,6 +395,8 @@ void Renderer::ReleaseDeviceResources() noexcept {
         m_pageContext->SetTarget(nullptr);
     }
 
+    m_noteEllipsisTrimming = nullptr;
+    m_noteTextFormat = nullptr;
     m_toolbarTextFormat = nullptr;
     m_emptyTextFormat = nullptr;
     m_toolbarTextBrush = nullptr;
@@ -892,6 +918,89 @@ bool Renderer::UpdateFloatingToolbarHover(float viewportXPx, float viewportYPx) 
     return true;
 }
 
+void Renderer::RebuildNoteTargets() {
+    m_noteTargets.clear();
+    if (!m_document || !m_document->IsOpen() || !m_annotations || m_pageRects.empty()) {
+        return;
+    }
+
+    const float scale = DpiScale();
+    const float viewTop = m_scrollY;
+    const float viewBottom = m_scrollY + static_cast<float>(m_viewportHeightPx);
+    const float minGutterW = std::round(165.0f * scale);
+    const float gutterGap = std::round(12.0f * scale);
+    const float rightEdgePad = std::round(10.0f * scale);
+    const float maxCardW = std::round(230.0f * scale);
+    const float cardH = std::round(52.0f * scale);
+    const float cardGap = std::round(8.0f * scale);
+    const float pinSize = std::round(18.0f * scale);
+
+    for (uint32_t i = 0; i < static_cast<uint32_t>(m_pageRects.size()); ++i) {
+        const auto& r = m_pageRects[i];
+        if (r.y + r.height < viewTop || r.y > viewBottom) {
+            continue;
+        }
+
+        const float drawX = std::round(r.x - m_scrollX);
+        const float drawY = std::round(r.y - m_scrollY);
+        const float drawW = r.width;
+        const float drawH = r.height;
+        const float pageRight = drawX + drawW;
+        const float availGutter = static_cast<float>(m_viewportWidthPx) - pageRight - gutterGap - rightEdgePad;
+        const bool useMarginCards = availGutter >= minGutterW;
+
+        float nextCardY = std::round(8.0f * scale);
+
+        for (const auto& mark : m_annotations->Marks()) {
+            if (mark.pageIndex != i || mark.note.empty()) {
+                continue;
+            }
+
+            if (useMarginCards) {
+                const float cardW = std::min(maxCardW, availGutter);
+                const float cardX = pageRight + gutterGap;
+                const float desiredY = drawY + mark.rect.top * drawH;
+                const float cardY = std::max(nextCardY, desiredY);
+                nextCardY = cardY + cardH + cardGap;
+
+                m_noteTargets.push_back(NoteHitTarget{
+                    mark.id,
+                    D2D1::RectF(cardX, cardY, cardX + cardW, cardY + cardH),
+                    true
+                });
+            } else {
+                const float mrRight = drawX + mark.rect.right * drawW;
+                const float mrTop = drawY + mark.rect.top * drawH;
+                const float px = std::clamp(
+                    mrRight - pinSize * 0.5f,
+                    4.0f,
+                    std::max(4.0f, static_cast<float>(m_viewportWidthPx) - pinSize - 4.0f));
+                const float py = std::clamp(
+                    mrTop - pinSize * 0.5f,
+                    4.0f,
+                    std::max(4.0f, static_cast<float>(m_viewportHeightPx) - pinSize - 4.0f));
+
+                m_noteTargets.push_back(NoteHitTarget{
+                    mark.id,
+                    D2D1::RectF(px, py, px + pinSize, py + pinSize),
+                    false
+                });
+            }
+        }
+    }
+}
+
+std::optional<uint64_t> Renderer::HitTestNoteTarget(float viewportXPx, float viewportYPx) const noexcept {
+    for (auto it = m_noteTargets.rbegin(); it != m_noteTargets.rend(); ++it) {
+        const auto& r = it->rect;
+        if (viewportXPx >= r.left && viewportXPx <= r.right &&
+            viewportYPx >= r.top && viewportYPx <= r.bottom) {
+            return it->markId;
+        }
+    }
+    return std::nullopt;
+}
+
 void Renderer::ClearCache() noexcept {
     m_cacheMap.clear();
     m_cacheList.clear();
@@ -1148,6 +1257,83 @@ HRESULT Renderer::Render() {
 
                 if (m_borderBrush) {
                     m_d2dContext->DrawRectangle(pageRect, m_borderBrush.get(), 1.0f);
+                }
+            }
+
+            RebuildNoteTargets();
+            if (!m_noteTargets.empty() && m_toolbarBgBrush && m_toolbarBorderBrush) {
+                const float scale = DpiScale();
+                const float cardRadius = std::round(6.0f * scale);
+                const float accentW = std::round(4.0f * scale);
+                const float textPad = std::round(8.0f * scale);
+
+                for (const auto& target : m_noteTargets) {
+                    const PageMark* mark = m_annotations ? m_annotations->FindMark(target.markId) : nullptr;
+                    if (!mark) {
+                        continue;
+                    }
+
+                    const float cr = static_cast<float>(mark->color.r) / 255.0f;
+                    const float cg = static_cast<float>(mark->color.g) / 255.0f;
+                    const float cb = static_cast<float>(mark->color.b) / 255.0f;
+
+                    if (target.isMarginCard) {
+                        if (mark->pageIndex < m_pageRects.size() && m_markBrush) {
+                            const auto& pr = m_pageRects[mark->pageIndex];
+                            const float anchorX = std::round(pr.x - m_scrollX) + mark->rect.right * pr.width;
+                            const float anchorY = std::round(pr.y - m_scrollY) +
+                                                  ((mark->rect.top + mark->rect.bottom) * 0.5f) * pr.height;
+                            const float cardMidY = (target.rect.top + target.rect.bottom) * 0.5f;
+                            m_markBrush->SetColor(D2D1::ColorF(cr, cg, cb, 0.55f));
+                            m_d2dContext->DrawLine(
+                                D2D1::Point2F(anchorX, anchorY),
+                                D2D1::Point2F(target.rect.left, cardMidY),
+                                m_markBrush.get(),
+                                1.0f);
+                        }
+
+                        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(target.rect, cardRadius, cardRadius);
+                        m_d2dContext->FillRoundedRectangle(rr, m_toolbarBgBrush.get());
+
+                        if (m_markBrush) {
+                            m_markBrush->SetColor(D2D1::ColorF(cr, cg, cb, 0.95f));
+                            m_d2dContext->FillRectangle(
+                                D2D1::RectF(target.rect.left, target.rect.top + 2.0f, target.rect.left + accentW, target.rect.bottom - 2.0f),
+                                m_markBrush.get());
+                        }
+
+                        ID2D1Brush* borderBrush = (m_selectedMarkId && *m_selectedMarkId == mark->id && m_selectionBorderBrush)
+                            ? static_cast<ID2D1Brush*>(m_selectionBorderBrush.get())
+                            : static_cast<ID2D1Brush*>(m_toolbarBorderBrush.get());
+                        m_d2dContext->DrawRoundedRectangle(rr, borderBrush, 1.0f);
+
+                        if (m_noteTextFormat && m_toolbarTextBrush) {
+                            const D2D1_RECT_F textRect = D2D1::RectF(
+                                target.rect.left + accentW + textPad,
+                                target.rect.top + std::round(5.0f * scale),
+                                target.rect.right - textPad,
+                                target.rect.bottom - std::round(5.0f * scale));
+                            m_d2dContext->DrawTextW(
+                                mark->note.c_str(),
+                                static_cast<UINT32>(mark->note.size()),
+                                m_noteTextFormat.get(),
+                                textRect,
+                                m_toolbarTextBrush.get());
+                        }
+                    } else {
+                        const D2D1_ROUNDED_RECT pin = D2D1::RoundedRect(
+                            target.rect,
+                            std::round(4.0f * scale),
+                            std::round(4.0f * scale));
+                        if (m_markBrush) {
+                            m_markBrush->SetColor(D2D1::ColorF(cr, cg, cb, 0.95f));
+                            m_d2dContext->FillRoundedRectangle(pin, m_markBrush.get());
+                        }
+                        m_d2dContext->DrawRoundedRectangle(pin, m_toolbarBorderBrush.get(), 1.0f);
+                        if (m_toolbarTextFormat && m_toolbarTextBrush) {
+                            m_d2dContext->DrawTextW(L"N", 1, m_toolbarTextFormat.get(), target.rect, m_toolbarTextBrush.get());
+                        }
+                    }
                 }
             }
 

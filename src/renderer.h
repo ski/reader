@@ -128,6 +128,15 @@ public:
     FloatingAction HitTestFloatingToolbar(float viewportXPx, float viewportYPx) const noexcept;
     bool UpdateFloatingToolbarHover(float viewportXPx, float viewportYPx) noexcept;
 
+    struct NoteHitTarget {
+        uint64_t markId = 0;
+        D2D1_RECT_F rect{};
+        bool isMarginCard = false;
+    };
+    void RebuildNoteTargets();
+    const std::vector<NoteHitTarget>& NoteTargets() const noexcept { return m_noteTargets; }
+    std::optional<uint64_t> HitTestNoteTarget(float viewportXPx, float viewportYPx) const noexcept;
+
     bool ViewportPointToPageNormalized(
         float viewportXPx,
         float viewportYPx,
@@ -269,6 +278,8 @@ private:
     winrt::com_ptr<IDWriteFactory> m_dwriteFactory;
     winrt::com_ptr<IDWriteTextFormat> m_emptyTextFormat;
     winrt::com_ptr<IDWriteTextFormat> m_toolbarTextFormat;
+    winrt::com_ptr<IDWriteTextFormat> m_noteTextFormat;
+    winrt::com_ptr<IDWriteInlineObject> m_noteEllipsisTrimming;
 
     struct FloatingButton {
         D2D1_RECT_F rect{};
@@ -286,6 +297,7 @@ private:
     D2D1_RECT_F m_toolbarRect{};
     std::vector<FloatingButton> m_toolbarButtons;
     FloatingAction m_hoveredToolbarAction = FloatingAction::None;
+    std::vector<NoteHitTarget> m_noteTargets;
 
     PdfNativeRenderer m_pdfRenderer;
 

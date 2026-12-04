@@ -432,6 +432,37 @@ int main() {
         renderer.ClearActiveSelection();
         renderer.RebuildFloatingToolbarLayout();
         ASSERT_TRUE(!renderer.IsFloatingToolbarVisible(), "Floating toolbar should hide after ClearActiveSelection");
+
+        // 12. Margin sticky-note card (wide gutter) vs Pin badge (narrow viewport)
+        reader::AnnotationStore noteStore;
+        const auto noteId = noteStore.AddMark(
+            0,
+            reader::NormalizedRect{ 0.1f, 0.2f, 0.5f, 0.3f },
+            reader::MarkStyle::Highlight,
+            reader::MarkColor{ 255, 235, 59 },
+            L"Sticky note test");
+        renderer.SetAnnotations(&noteStore);
+
+        // Wide viewport with FitPage -> plenty of right gutter for margin card
+        renderer.SetZoomMode(reader::ZoomMode::FitPage);
+        renderer.Resize(1400, 800);
+        renderer.RebuildNoteTargets();
+        ASSERT_TRUE(renderer.NoteTargets().size() == 1, "Should have 1 note target in wide viewport");
+        ASSERT_TRUE(renderer.NoteTargets()[0].isMarginCard, "Wide viewport should render margin sticky-note card");
+        const D2D1_RECT_F cardRc = renderer.NoteTargets()[0].rect;
+        const auto hitCard = renderer.HitTestNoteTarget((cardRc.left + cardRc.right) * 0.5f, (cardRc.top + cardRc.bottom) * 0.5f);
+        ASSERT_TRUE(hitCard.has_value() && *hitCard == noteId, "HitTestNoteTarget should hit margin card");
+
+        // Narrow viewport with FitWidth -> collapses to pin badge
+        renderer.SetZoomMode(reader::ZoomMode::FitWidth);
+        renderer.Resize(500, 800);
+        renderer.RebuildNoteTargets();
+        ASSERT_TRUE(renderer.NoteTargets().size() == 1, "Should have 1 note target in narrow viewport");
+        ASSERT_TRUE(!renderer.NoteTargets()[0].isMarginCard, "Narrow viewport should fall back to pin badge");
+        const D2D1_RECT_F pinRc = renderer.NoteTargets()[0].rect;
+        const auto hitPin = renderer.HitTestNoteTarget((pinRc.left + pinRc.right) * 0.5f, (pinRc.top + pinRc.bottom) * 0.5f);
+        ASSERT_TRUE(hitPin.has_value() && *hitPin == noteId, "HitTestNoteTarget should hit pin badge");
+        renderer.SetAnnotations(nullptr);
     }
 
     std::cout << "All pdf_render_test assertions passed. CacheEntries=" << renderer.CacheEntryCount() << "\n";

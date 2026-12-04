@@ -39,6 +39,13 @@ enum CommandId : WORD {
     IDM_VIEW_ZOOM_RESET = 2003,
     IDM_VIEW_FIT_WIDTH = 2004,
     IDM_VIEW_FIT_PAGE = 2005,
+    IDM_VIEW_TOGGLE_DRAWER = 2006,
+
+    IDC_DRAWER_LIST = 2101,
+    IDC_DRAWER_EDIT = 2102,
+    IDC_DRAWER_SAVE = 2103,
+    IDC_DRAWER_DELETE = 2104,
+    IDC_DRAWER_AGENT = 2105,
 
     IDM_NAV_FIRST = 3001,
     IDM_NAV_PREV = 3002,
@@ -230,6 +237,7 @@ bool AppWindow::Create(HINSTANCE instance, int showCmd, const std::wstring& init
         return false;
     }
 
+    CreateNotesDrawer();
     LayoutChildren();
 
     RECT viewRc{};
@@ -315,6 +323,8 @@ void AppWindow::CreateMenusAndAccelerators() {
     AppendMenuW(viewMenu.get(), MF_SEPARATOR, 0, nullptr);
     AppendMenuW(viewMenu.get(), MF_STRING, IDM_VIEW_FIT_WIDTH, L"Fit to &Width\tCtrl+1");
     AppendMenuW(viewMenu.get(), MF_STRING, IDM_VIEW_FIT_PAGE, L"Fit to &Page\tCtrl+2");
+    AppendMenuW(viewMenu.get(), MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(viewMenu.get(), MF_STRING, IDM_VIEW_TOGGLE_DRAWER, L"&Notes & Comments Drawer\tCtrl+Shift+N");
 
     AppendMenuW(navMenu.get(), MF_STRING, IDM_NAV_FIRST, L"&First Page\tHome");
     AppendMenuW(navMenu.get(), MF_STRING, IDM_NAV_PREV, L"&Previous Page\tPage Up");
@@ -334,6 +344,7 @@ void AppWindow::CreateMenusAndAccelerators() {
         { FVIRTKEY | FCONTROL, 'W', IDM_FILE_CLOSE },
         { FVIRTKEY | FCONTROL, 'C', IDM_MARK_COPY_IMAGE },
         { FVIRTKEY | FCONTROL | FSHIFT, 'C', IDM_MARK_COPY_TEXT },
+        { FVIRTKEY | FCONTROL | FSHIFT, 'N', IDM_VIEW_TOGGLE_DRAWER },
         { FVIRTKEY | FCONTROL, 'Z', IDM_MARK_UNDO },
         { FVIRTKEY | FCONTROL, 'Y', IDM_MARK_REDO },
         { FVIRTKEY | FCONTROL, VK_OEM_PLUS, IDM_VIEW_ZOOM_IN },
@@ -422,6 +433,166 @@ void AppWindow::UpdateMarksMenu() {
             static_cast<UINT_PTR>(IDM_MARK_JUMP_BASE + i),
             label);
     }
+    UpdateNotesDrawer();
+}
+
+void AppWindow::CreateNotesDrawer() {
+    static constexpr wchar_t kDrawerClass[] = L"NativePdfViewerNotesDrawer";
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+        if (msg == WM_COMMAND) {
+            if (HWND parent = GetParent(hwnd)) {
+                return SendMessageW(parent, msg, wParam, lParam);
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    };
+    wc.hInstance = m_instance;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = kDrawerClass;
+    RegisterClassExW(&wc);
+
+    m_drawerHwnd = CreateWindowExW(
+        0,
+        kDrawerClass,
+        nullptr,
+        WS_CHILD | WS_CLIPSIBLINGS | WS_BORDER,
+        0,
+        0,
+        300,
+        400,
+        m_frameHwnd,
+        nullptr,
+        m_instance,
+        nullptr);
+    if (!m_drawerHwnd) {
+        return;
+    }
+
+    m_drawerListHwnd = CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        L"LISTBOX",
+        nullptr,
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+        0, 0, 100, 100,
+        m_drawerHwnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_DRAWER_LIST)),
+        m_instance,
+        nullptr);
+
+    m_drawerEditHwnd = CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        L"EDIT",
+        nullptr,
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+        0, 0, 100, 100,
+        m_drawerHwnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_DRAWER_EDIT)),
+        m_instance,
+        nullptr);
+
+    m_drawerSaveBtnHwnd = CreateWindowExW(
+        0,
+        L"BUTTON",
+        L"Save Note",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        0, 0, 80, 26,
+        m_drawerHwnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_DRAWER_SAVE)),
+        m_instance,
+        nullptr);
+
+    m_drawerDeleteBtnHwnd = CreateWindowExW(
+        0,
+        L"BUTTON",
+        L"Delete",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        0, 0, 70, 26,
+        m_drawerHwnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_DRAWER_DELETE)),
+        m_instance,
+        nullptr);
+
+    m_drawerAgentBtnHwnd = CreateWindowExW(
+        0,
+        L"BUTTON",
+        L"Ask Agent (Soon)",
+        WS_CHILD | WS_VISIBLE | WS_DISABLED | BS_PUSHBUTTON,
+        0, 0, 110, 26,
+        m_drawerHwnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_DRAWER_AGENT)),
+        m_instance,
+        nullptr);
+}
+
+void AppWindow::UpdateNotesDrawer() {
+    if (!m_drawerListHwnd || !m_drawerEditHwnd) {
+        return;
+    }
+
+    m_updatingDrawer = true;
+    SendMessageW(m_drawerListHwnd, LB_RESETCONTENT, 0, 0);
+
+    const auto& marks = m_annotations.Marks();
+    int selectedIdx = LB_ERR;
+    for (size_t i = 0; i < marks.size(); ++i) {
+        const auto& m = marks[i];
+        const wchar_t* styleName = L"Highlight";
+        if (m.style == MarkStyle::Underline) styleName = L"Underline";
+        else if (m.style == MarkStyle::Box) styleName = L"Box";
+
+        std::wstring preview = m.note;
+        for (wchar_t& ch : preview) {
+            if (ch == L'\r' || ch == L'\n' || ch == L'\t') {
+                ch = L' ';
+            }
+        }
+        if (preview.size() > 42) {
+            preview = preview.substr(0, 39) + L"...";
+        }
+
+        std::wstring row = L"P" + std::to_wstring(m.pageIndex + 1) + L" | " + styleName;
+        if (!preview.empty()) {
+            row += L" - " + preview;
+        }
+
+        const LRESULT idx = SendMessageW(m_drawerListHwnd, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row.c_str()));
+        if (idx >= 0) {
+            SendMessageW(m_drawerListHwnd, LB_SETITEMDATA, static_cast<WPARAM>(idx), static_cast<LPARAM>(m.id));
+            if (m_selectedMarkId && *m_selectedMarkId == m.id) {
+                selectedIdx = static_cast<int>(idx);
+            }
+        }
+    }
+
+    if (selectedIdx != LB_ERR) {
+        SendMessageW(m_drawerListHwnd, LB_SETCURSEL, static_cast<WPARAM>(selectedIdx), 0);
+        const PageMark* selMark = m_annotations.FindMark(*m_selectedMarkId);
+        SetWindowTextW(m_drawerEditHwnd, selMark ? selMark->note.c_str() : L"");
+        EnableWindow(m_drawerEditHwnd, TRUE);
+        EnableWindow(m_drawerSaveBtnHwnd, TRUE);
+        EnableWindow(m_drawerDeleteBtnHwnd, TRUE);
+    } else {
+        SetWindowTextW(m_drawerEditHwnd, L"");
+        EnableWindow(m_drawerEditHwnd, FALSE);
+        EnableWindow(m_drawerSaveBtnHwnd, FALSE);
+        EnableWindow(m_drawerDeleteBtnHwnd, FALSE);
+    }
+
+    m_updatingDrawer = false;
+}
+
+void AppWindow::ToggleNotesDrawer() {
+    m_drawerOpen = !m_drawerOpen;
+    if (m_drawerHwnd) {
+        ShowWindow(m_drawerHwnd, m_drawerOpen ? SW_SHOW : SW_HIDE);
+    }
+    LayoutChildren();
+    UpdateNotesDrawer();
+    UpdateChrome();
+    InvalidateViewport();
 }
 
 void AppWindow::LayoutChildren() {
@@ -449,16 +620,57 @@ void AppWindow::LayoutChildren() {
         SendMessageW(m_statusHwnd, SB_SETPARTS, 3, reinterpret_cast<LPARAM>(parts));
     }
 
+    const int drawerW = (m_drawerOpen && m_drawerHwnd) ? std::min(ScaleDip(300, m_dpi), std::max(180, clientW / 2)) : 0;
+    const int viewW = std::max<int>(1, clientW - drawerW);
+    const int viewH = std::max<int>(1, clientH - statusH);
+
     if (m_viewportHwnd) {
-        const int viewH = std::max<int>(1, clientH - statusH);
         SetWindowPos(
             m_viewportHwnd,
             nullptr,
             0,
             0,
-            clientW,
+            viewW,
             viewH,
             SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    if (m_drawerHwnd && m_drawerOpen) {
+        SetWindowPos(
+            m_drawerHwnd,
+            nullptr,
+            viewW,
+            0,
+            drawerW,
+            viewH,
+            SWP_NOZORDER | SWP_NOACTIVATE);
+
+        const int pad = ScaleDip(8, m_dpi);
+        const int btnH = ScaleDip(26, m_dpi);
+        const int editH = ScaleDip(110, m_dpi);
+        const int innerW = std::max(40, drawerW - 2 * pad);
+        const int listH = std::max(60, viewH - editH - btnH - 4 * pad);
+
+        if (m_drawerListHwnd) {
+            SetWindowPos(m_drawerListHwnd, nullptr, pad, pad, innerW, listH, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        const int editY = pad + listH + pad;
+        if (m_drawerEditHwnd) {
+            SetWindowPos(m_drawerEditHwnd, nullptr, pad, editY, innerW, editH, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        const int btnY = editY + editH + pad;
+        const int saveW = ScaleDip(80, m_dpi);
+        const int delW = ScaleDip(62, m_dpi);
+        const int agentW = std::max(60, innerW - saveW - delW - 2 * ScaleDip(4, m_dpi));
+        if (m_drawerSaveBtnHwnd) {
+            SetWindowPos(m_drawerSaveBtnHwnd, nullptr, pad, btnY, saveW, btnH, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        if (m_drawerDeleteBtnHwnd) {
+            SetWindowPos(m_drawerDeleteBtnHwnd, nullptr, pad + saveW + ScaleDip(4, m_dpi), btnY, delW, btnH, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        if (m_drawerAgentBtnHwnd) {
+            SetWindowPos(m_drawerAgentBtnHwnd, nullptr, pad + saveW + delW + 2 * ScaleDip(4, m_dpi), btnY, agentW, btnH, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     }
 }
 
@@ -547,6 +759,7 @@ void AppWindow::UpdateChrome() {
             CheckMenuItem(menu, IDM_VIEW_FIT_WIDTH, MF_BYCOMMAND | (zm == ZoomMode::FitWidth ? MF_CHECKED : MF_UNCHECKED));
             CheckMenuItem(menu, IDM_VIEW_FIT_PAGE, MF_BYCOMMAND | (zm == ZoomMode::FitPage ? MF_CHECKED : MF_UNCHECKED));
             CheckMenuItem(menu, IDM_VIEW_ZOOM_RESET, MF_BYCOMMAND | (zm == ZoomMode::Custom && zoomPct == 100 ? MF_CHECKED : MF_UNCHECKED));
+            CheckMenuItem(menu, IDM_VIEW_TOGGLE_DRAWER, MF_BYCOMMAND | (m_drawerOpen ? MF_CHECKED : MF_UNCHECKED));
         }
     }
 
@@ -786,6 +999,46 @@ void AppWindow::HandleCommand(WORD commandId) {
         UpdateScrollBars();
         UpdateChrome();
         InvalidateViewport();
+        break;
+    case IDM_VIEW_TOGGLE_DRAWER:
+        ToggleNotesDrawer();
+        break;
+    case IDC_DRAWER_LIST:
+        if (!m_updatingDrawer && m_drawerListHwnd) {
+            const LRESULT selIdx = SendMessageW(m_drawerListHwnd, LB_GETCURSEL, 0, 0);
+            if (selIdx != LB_ERR) {
+                const uint64_t markId = static_cast<uint64_t>(
+                    SendMessageW(m_drawerListHwnd, LB_GETITEMDATA, static_cast<WPARAM>(selIdx), 0));
+                if (const PageMark* m = m_annotations.FindMark(markId)) {
+                    m_selectedMarkId = m->id;
+                    m_renderer.SetSelectedMarkId(m->id);
+                    m_renderer.ClearActiveSelection();
+                    m_renderer.ScrollToPage(m->pageIndex);
+                    UpdateNotesDrawer();
+                    UpdateScrollBars();
+                    UpdateChrome();
+                    InvalidateViewport();
+                }
+            }
+        }
+        break;
+    case IDC_DRAWER_SAVE:
+        if (m_selectedMarkId && m_drawerEditHwnd) {
+            const int len = GetWindowTextLengthW(m_drawerEditHwnd);
+            std::wstring buf(static_cast<size_t>(std::max(0, len)) + 1, L'\0');
+            if (len > 0) {
+                GetWindowTextW(m_drawerEditHwnd, buf.data(), len + 1);
+            }
+            buf.resize(static_cast<size_t>(std::max(0, len)));
+            m_annotations.UpdateMarkNote(*m_selectedMarkId, buf);
+            SaveAnnotationsForCurrentDocument();
+            UpdateMarksMenu();
+            UpdateChrome();
+            InvalidateViewport();
+        }
+        break;
+    case IDC_DRAWER_DELETE:
+        HandleCommand(IDM_MARK_DELETE);
         break;
     case IDM_NAV_FIRST:
         if (m_document.IsOpen()) {
@@ -1112,6 +1365,21 @@ void AppWindow::HandleMouseDown(int x, int y) {
         return;
     }
 
+    if (const auto noteHit = m_renderer.HitTestNoteTarget(static_cast<float>(x), static_cast<float>(y))) {
+        m_selectedMarkId = *noteHit;
+        m_renderer.SetSelectedMarkId(m_selectedMarkId);
+        m_renderer.ClearActiveSelection();
+        UpdateMarksMenu();
+        UpdateChrome();
+        InvalidateViewport();
+        if (m_drawerOpen && m_drawerEditHwnd) {
+            SetFocus(m_drawerEditHwnd);
+        } else {
+            ExecuteFloatingAction(FloatingAction::AddNote);
+        }
+        return;
+    }
+
     uint32_t pageIdx = 0;
     float normX = 0.0f;
     float normY = 0.0f;
@@ -1153,7 +1421,10 @@ void AppWindow::HandleMouseMove(int x, int y) {
         const bool onToolbar = m_renderer.HitTestFloatingToolbar(
             static_cast<float>(x),
             static_cast<float>(y)) != FloatingAction::None;
-        SetCursor(LoadCursorW(nullptr, onToolbar ? IDC_HAND : IDC_ARROW));
+        const bool onNote = m_renderer.HitTestNoteTarget(
+            static_cast<float>(x),
+            static_cast<float>(y)).has_value();
+        SetCursor(LoadCursorW(nullptr, (onToolbar || onNote) ? IDC_HAND : IDC_ARROW));
         if (hoverChanged) {
             InvalidateViewport();
         }

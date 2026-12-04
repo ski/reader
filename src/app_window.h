@@ -53,8 +53,11 @@ private:
     LRESULT HandleViewportMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 
     void CreateMenusAndAccelerators();
+    void CreateNotesDrawer();
     void UpdateRecentFilesMenu();
     void UpdateMarksMenu();
+    void UpdateNotesDrawer();
+    void ToggleNotesDrawer();
     void LayoutChildren();
     void UpdateThemeFromSystem();
     void UpdateScrollBars();
@@ -87,6 +90,14 @@ private:
     HWND m_frameHwnd = nullptr;
     HWND m_viewportHwnd = nullptr;
     HWND m_statusHwnd = nullptr;
+    HWND m_drawerHwnd = nullptr;
+    HWND m_drawerListHwnd = nullptr;
+    HWND m_drawerEditHwnd = nullptr;
+    HWND m_drawerSaveBtnHwnd = nullptr;
+    HWND m_drawerDeleteBtnHwnd = nullptr;
+    HWND m_drawerAgentBtnHwnd = nullptr;
+    bool m_drawerOpen = false;
+    bool m_updatingDrawer = false;
 
     UniqueMenu m_menuBar;
     HMENU m_recentMenu = nullptr;
