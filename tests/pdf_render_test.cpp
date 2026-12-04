@@ -376,6 +376,26 @@ int main() {
         ASSERT_TRUE(sel.hasSelection && sel.rect.left < sel.rect.right, "Renderer ActiveSelection should normalize");
         renderer.ClearActiveSelection();
         ASSERT_TRUE(!renderer.GetActiveSelection().hasSelection, "ClearActiveSelection should clear");
+
+        // 9. High-DPI region crop & PNG encoding
+        reader::RegionContextPayload payload;
+        const HRESULT cropHr = renderer.CaptureRegionPayload(
+            doc,
+            0,
+            reader::NormalizedRect{ 0.1f, 0.1f, 0.9f, 0.4f },
+            2.0f,
+            true,
+            payload);
+        ASSERT_TRUE(SUCCEEDED(cropHr), "CaptureRegionPayload should succeed");
+        ASSERT_TRUE(payload.widthPx > 100 && payload.heightPx > 100, "Cropped region should have high-DPI dimensions");
+        ASSERT_TRUE(payload.bgraPixels.size() == static_cast<size_t>(payload.widthPx) * payload.heightPx * 4ull,
+                    "Cropped BGRA buffer size should match dimensions");
+        const PixelStats cropStats = AnalyzeBgra(payload.bgraPixels);
+        ASSERT_TRUE(cropStats.nonWhitePixels > 500, "Cropped region on Page 1 should contain non-white rendered content");
+        ASSERT_TRUE(payload.pngBytes.size() > 16, "Encoded PNG bytes should be non-empty");
+        ASSERT_TRUE(payload.pngBytes[0] == 0x89 && payload.pngBytes[1] == 'P' &&
+                    payload.pngBytes[2] == 'N' && payload.pngBytes[3] == 'G',
+                    "Encoded PNG should start with PNG signature");
     }
 
     std::cout << "All pdf_render_test assertions passed. CacheEntries=" << renderer.CacheEntryCount() << "\n";

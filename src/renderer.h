@@ -48,6 +48,16 @@ struct ActiveSelection {
     NormalizedRect rect;
 };
 
+struct RegionContextPayload {
+    std::wstring filePath;
+    uint32_t pageIndex = 0;
+    NormalizedRect rect;
+    uint32_t widthPx = 0;
+    uint32_t heightPx = 0;
+    std::vector<uint8_t> bgraPixels;
+    std::vector<uint8_t> pngBytes;
+};
+
 class Renderer {
 public:
     static constexpr float kMinZoom = 0.25f;
@@ -124,6 +134,20 @@ public:
         uint32_t widthPx,
         uint32_t heightPx,
         std::vector<uint8_t>& outBgra);
+
+    HRESULT CaptureRegionPayload(
+        const PdfDocumentWrapper& doc,
+        uint32_t pageIndex,
+        const NormalizedRect& region,
+        float scaleFactor,
+        bool encodePng,
+        RegionContextPayload& outPayload);
+
+    static HRESULT EncodeBgraToPng(
+        uint32_t widthPx,
+        uint32_t heightPx,
+        const std::vector<uint8_t>& bgra,
+        std::vector<uint8_t>& outPng);
 
     size_t CacheEntryCount() const noexcept { return m_cacheMap.size(); }
     size_t CacheMemoryBytes() const noexcept { return m_cacheMemoryBytes; }

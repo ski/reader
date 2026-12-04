@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 
+#include <wincodec.h>
 #include <winrt/Windows.Foundation.h>
 
 namespace reader {
@@ -1048,6 +1049,154 @@ HRESULT Renderer::RenderPageToBgraBuffer(
     }
 
     stagingBitmap->Unmap();
+    return S_OK;
+}
+
+HRESULT Renderer::CaptureRegionPayload(
+    const PdfDocumentWrapper& doc,
+    uint32_t pageIndex,
+    const NormalizedRect& region,
+    float scaleFactor,
+    bool encodePng,
+    RegionContextPayload& outPayload) {
+    if (!doc.IsOpen() || pageIndex >= doc.PageCount()) {
+        return E_INVALIDARG;
+    }
+
+    const NormalizedRect nr = region.Normalized();
+    if (nr.Width() <= 0.0f || nr.Height() <= 0.0f) {
+        return E_INVALIDARG;
+    }
+
+    const PageInfo info = doc.GetPageInfo(pageIndex);
+    const float clampedScale = std::clamp(scaleFactor, 1.0f, 3.0f);
+    uint32_t fullW = std::max(1u, static_cast<uint32_t>(std::round(info.widthDip * clampedScale)));
+    uint32_t fullH = std::max(1u, static_cast<uint32_t>(std::round(info.heightDip * clampedScale)));
+
+    if (fullW > kMaxBitmapEdgeCap || fullH > kMaxBitmapEdgeCap) {
+        const float ratio = static_cast<float>(kMaxBitmapEdgeCap) / static_cast<float>(std::max(fullW, fullH));
+        fullW = std::max(1u, static_cast<uint32_t>(std::round(fullW * ratio)));
+        fullH = std::max(1u, static_cast<uint32_t>(std::round(fullH * ratio)));
+    }
+
+    std::vector<uint8_t> fullBgra;
+    HRESULT hr = RenderPageToBgraBuffer(doc, pageIndex, fullW, fullH, fullBgra);
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    const uint32_t x0 = std::min(fullW - 1, static_cast<uint32_t>(std::floor(nr.left * fullW)));
+    const uint32_t y0 = std::min(fullH - 1, static_cast<uint32_t>(std::floor(nr.top * fullH)));
+    const uint32_t x1 = std::clamp(static_cast<uint32_t>(std::ceil(nr.right * fullW)), x0 + 1, fullW);
+    const uint32_t y1 = std::clamp(static_cast<uint32_t>(std::ceil(nr.bottom * fullH)), y0 + 1, fullH);
+    const uint32_t cropW = x1 - x0;
+    const uint32_t cropH = y1 - y0;
+
+    outPayload = RegionContextPayload{};
+    outPayload.filePath = doc.FilePath();
+    outPayload.pageIndex = pageIndex;
+    outPayload.rect = nr;
+    outPayload.widthPx = cropW;
+    outPayload.heightPx = cropH;
+    outPayload.bgraPixels.resize(static_cast<size_t>(cropW) * static_cast<size_t>(cropH) * 4ull);
+
+    const size_t fullStride = static_cast<size_t>(fullW) * 4ull;
+    const size_t cropStride = static_cast<size_t>(cropW) * 4ull;
+    for (uint32_t row = 0; row < cropH; ++row) {
+        const uint8_t* src = fullBgra.data() + static_cast<size_t>(y0 + row) * fullStride + static_cast<size_t>(x0) * 4ull;
+        uint8_t* dst = outPayload.bgraPixels.data() + static_cast<size_t>(row) * cropStride;
+        std::memcpy(dst, src, cropStride);
+    }
+
+    if (encodePng) {
+        hr = EncodeBgraToPng(cropW, cropH, outPayload.bgraPixels, outPayload.pngBytes);
+        if (FAILED(hr)) {
+            return hr;
+        }
+    }
+
+    return S_OK;
+}
+
+HRESULT Renderer::EncodeBgraToPng(
+    uint32_t widthPx,
+    uint32_t heightPx,
+    const std::vector<uint8_t>& bgra,
+    std::vector<uint8_t>& outPng) {
+    if (widthPx == 0 || heightPx == 0 ||
+        bgra.size() < static_cast<size_t>(widthPx) * static_cast<size_t>(heightPx) * 4ull) {
+        return E_INVALIDARG;
+    }
+
+    winrt::com_ptr<IWICImagingFactory> wic;
+    HRESULT hr = CoCreateInstance(
+        CLSID_WICImagingFactory,
+        nullptr,
+        CLSCTX_INPROC_SERVER,
+        __uuidof(IWICImagingFactory),
+        wic.put_void());
+    if (FAILED(hr) || !wic) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    winrt::com_ptr<IStream> memStream;
+    hr = CreateStreamOnHGlobal(nullptr, TRUE, memStream.put());
+    if (FAILED(hr) || !memStream) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    winrt::com_ptr<IWICBitmapEncoder> encoder;
+    hr = wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.put());
+    if (FAILED(hr)) return hr;
+
+    hr = encoder->Initialize(memStream.get(), WICBitmapEncoderNoCache);
+    if (FAILED(hr)) return hr;
+
+    winrt::com_ptr<IWICBitmapFrameEncode> frame;
+    hr = encoder->CreateNewFrame(frame.put(), nullptr);
+    if (FAILED(hr)) return hr;
+
+    hr = frame->Initialize(nullptr);
+    if (FAILED(hr)) return hr;
+
+    hr = frame->SetSize(widthPx, heightPx);
+    if (FAILED(hr)) return hr;
+
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+    hr = frame->SetPixelFormat(&format);
+    if (FAILED(hr)) return hr;
+
+    const UINT stride = widthPx * 4u;
+    const UINT bufferSize = stride * heightPx;
+    hr = frame->WritePixels(
+        heightPx,
+        stride,
+        bufferSize,
+        const_cast<BYTE*>(bgra.data()));
+    if (FAILED(hr)) return hr;
+
+    hr = frame->Commit();
+    if (FAILED(hr)) return hr;
+
+    hr = encoder->Commit();
+    if (FAILED(hr)) return hr;
+
+    STATSTG stat{};
+    hr = memStream->Stat(&stat, STATFLAG_NONAME);
+    if (FAILED(hr)) return hr;
+
+    const size_t totalBytes = static_cast<size_t>(stat.cbSize.QuadPart);
+    outPng.resize(totalBytes);
+
+    LARGE_INTEGER zero{};
+    hr = memStream->Seek(zero, STREAM_SEEK_SET, nullptr);
+    if (FAILED(hr)) return hr;
+
+    ULONG bytesRead = 0;
+    hr = memStream->Read(outPng.data(), static_cast<ULONG>(totalBytes), &bytesRead);
+    if (FAILED(hr)) return hr;
+
+    outPng.resize(bytesRead);
     return S_OK;
 }
 

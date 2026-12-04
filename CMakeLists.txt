@@ -49,6 +49,7 @@ target_link_libraries(pdf_viewer_core
         dxgi
         d2d1
         dwrite
+        windowscodecs
         windowsapp
         windows.data.pdf
 )

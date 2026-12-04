@@ -76,6 +76,7 @@ private:
     void HandleMouseUp(int x, int y);
     void ShowSelectionContextMenu(int screenX, int screenY);
     void ApplyMarkToActiveSelection(MarkStyle style, MarkColor color);
+    void CopySelectedRegionToClipboard();
 
     HINSTANCE m_instance = nullptr;
     HWND m_frameHwnd = nullptr;

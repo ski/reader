@@ -53,6 +53,7 @@ enum CommandId : WORD {
     IDM_MARK_BOX = 4006,
     IDM_MARK_CLEAR_SELECTION = 4007,
     IDM_MARK_DELETE = 4008,
+    IDM_MARK_COPY_IMAGE = 4020,
     IDM_MARK_UNDO = 4009,
     IDM_MARK_REDO = 4010,
     IDM_MARK_CLEAR_ALL = 4011,
@@ -301,6 +302,7 @@ void AppWindow::CreateMenusAndAccelerators() {
     AppendMenuW(editMenu.get(), MF_STRING, IDM_MARK_UNDO, L"&Undo Mark\tCtrl+Z");
     AppendMenuW(editMenu.get(), MF_STRING, IDM_MARK_REDO, L"&Redo Mark\tCtrl+Y");
     AppendMenuW(editMenu.get(), MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(editMenu.get(), MF_STRING, IDM_MARK_COPY_IMAGE, L"Copy &Image\tCtrl+C");
     AppendMenuW(editMenu.get(), MF_STRING, IDM_MARK_DELETE, L"&Delete Selected Mark\tDel");
     AppendMenuW(editMenu.get(), MF_STRING, IDM_MARK_CLEAR_ALL, L"&Clear All Marks");
 
@@ -327,6 +329,7 @@ void AppWindow::CreateMenusAndAccelerators() {
     static constexpr ACCEL accels[] = {
         { FVIRTKEY | FCONTROL, 'O', IDM_FILE_OPEN },
         { FVIRTKEY | FCONTROL, 'W', IDM_FILE_CLOSE },
+        { FVIRTKEY | FCONTROL, 'C', IDM_MARK_COPY_IMAGE },
         { FVIRTKEY | FCONTROL, 'Z', IDM_MARK_UNDO },
         { FVIRTKEY | FCONTROL, 'Y', IDM_MARK_REDO },
         { FVIRTKEY | FCONTROL, VK_OEM_PLUS, IDM_VIEW_ZOOM_IN },
@@ -530,6 +533,8 @@ void AppWindow::UpdateChrome() {
             EnableMenuItem(menu, IDM_NAV_LAST, MF_BYCOMMAND | docState);
             EnableMenuItem(menu, IDM_MARK_UNDO, MF_BYCOMMAND | ((hasDoc && m_annotations.CanUndo()) ? MF_ENABLED : MF_GRAYED));
             EnableMenuItem(menu, IDM_MARK_REDO, MF_BYCOMMAND | ((hasDoc && m_annotations.CanRedo()) ? MF_ENABLED : MF_GRAYED));
+            const bool hasCopyTarget = hasDoc && (m_renderer.GetActiveSelection().hasSelection || m_selectedMarkId.has_value());
+            EnableMenuItem(menu, IDM_MARK_COPY_IMAGE, MF_BYCOMMAND | (hasCopyTarget ? MF_ENABLED : MF_GRAYED));
             EnableMenuItem(menu, IDM_MARK_DELETE, MF_BYCOMMAND | ((hasDoc && m_selectedMarkId.has_value()) ? MF_ENABLED : MF_GRAYED));
             EnableMenuItem(menu, IDM_MARK_CLEAR_ALL, MF_BYCOMMAND | ((hasDoc && !m_annotations.Marks().empty()) ? MF_ENABLED : MF_GRAYED));
 
@@ -833,7 +838,11 @@ void AppWindow::HandleCommand(WORD commandId) {
         break;
     case IDM_MARK_CLEAR_SELECTION:
         m_renderer.ClearActiveSelection();
+        UpdateChrome();
         InvalidateViewport();
+        break;
+    case IDM_MARK_COPY_IMAGE:
+        CopySelectedRegionToClipboard();
         break;
     case IDM_MARK_DELETE:
         if (m_selectedMarkId && m_annotations.RemoveMark(*m_selectedMarkId)) {
@@ -1198,6 +1207,7 @@ void AppWindow::ShowSelectionContextMenu(int screenX, int screenY) {
         AppendMenuW(popup.get(), MF_STRING, IDM_MARK_UNDERLINE, L"Underline");
         AppendMenuW(popup.get(), MF_STRING, IDM_MARK_BOX, L"Box Outline");
         AppendMenuW(popup.get(), MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(popup.get(), MF_STRING, IDM_MARK_COPY_IMAGE, L"Copy Image\tCtrl+C");
         AppendMenuW(popup.get(), MF_STRING, IDM_MARK_CLEAR_SELECTION, L"Clear Selection");
     } else if (hasMark) {
         UniqueMenu colorMenu(CreatePopupMenu());
@@ -1214,6 +1224,7 @@ void AppWindow::ShowSelectionContextMenu(int screenX, int screenY) {
 
         AppendMenuW(popup.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(colorMenu.release()), L"Change Color");
         AppendMenuW(popup.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(styleMenu.release()), L"Change Style");
+        AppendMenuW(popup.get(), MF_STRING, IDM_MARK_COPY_IMAGE, L"Copy Image\tCtrl+C");
         AppendMenuW(popup.get(), MF_SEPARATOR, 0, nullptr);
         AppendMenuW(popup.get(), MF_STRING, IDM_MARK_DELETE, L"Delete Mark\tDel");
     }
@@ -1241,6 +1252,95 @@ void AppWindow::ApplyMarkToActiveSelection(MarkStyle style, MarkColor color) {
     UpdateMarksMenu();
     UpdateChrome();
     InvalidateViewport();
+}
+
+void AppWindow::CopySelectedRegionToClipboard() {
+    if (!m_document.IsOpen()) {
+        return;
+    }
+
+    uint32_t pageIdx = 0;
+    NormalizedRect region{};
+    const auto sel = m_renderer.GetActiveSelection();
+    if (sel.hasSelection) {
+        pageIdx = sel.pageIndex;
+        region = sel.rect;
+    } else if (m_selectedMarkId) {
+        const PageMark* mark = m_annotations.FindMark(*m_selectedMarkId);
+        if (!mark) {
+            return;
+        }
+        pageIdx = mark->pageIndex;
+        region = mark->rect;
+    } else {
+        return;
+    }
+
+    const float renderScale = std::max(2.0f, (static_cast<float>(m_dpi) / 96.0f) * m_renderer.EffectiveZoom());
+    RegionContextPayload payload;
+    if (FAILED(m_renderer.CaptureRegionPayload(m_document, pageIdx, region, renderScale, false, payload))) {
+        return;
+    }
+
+    const size_t stride = static_cast<size_t>(payload.widthPx) * 4ull;
+    const size_t pixelBytes = stride * static_cast<size_t>(payload.heightPx);
+    const size_t totalBytes = sizeof(BITMAPINFOHEADER) + pixelBytes;
+
+    struct GlobalMemGuard {
+        HGLOBAL h = nullptr;
+        explicit GlobalMemGuard(HGLOBAL ptr) noexcept : h(ptr) {}
+        ~GlobalMemGuard() {
+            if (h) {
+                GlobalFree(h);
+            }
+        }
+        GlobalMemGuard(const GlobalMemGuard&) = delete;
+        GlobalMemGuard& operator=(const GlobalMemGuard&) = delete;
+    };
+
+    GlobalMemGuard mem(GlobalAlloc(GMEM_MOVEABLE, totalBytes));
+    if (!mem.h) {
+        return;
+    }
+
+    void* raw = GlobalLock(mem.h);
+    if (!raw) {
+        return;
+    }
+
+    auto* bih = static_cast<BITMAPINFOHEADER*>(raw);
+    *bih = BITMAPINFOHEADER{};
+    bih->biSize = sizeof(BITMAPINFOHEADER);
+    bih->biWidth = static_cast<LONG>(payload.widthPx);
+    bih->biHeight = static_cast<LONG>(payload.heightPx); // positive = bottom-up DIB
+    bih->biPlanes = 1;
+    bih->biBitCount = 32;
+    bih->biCompression = BI_RGB;
+    bih->biSizeImage = static_cast<DWORD>(pixelBytes);
+
+    auto* dstPixels = static_cast<uint8_t*>(raw) + sizeof(BITMAPINFOHEADER);
+    for (uint32_t row = 0; row < payload.heightPx; ++row) {
+        const uint32_t srcRow = payload.heightPx - 1 - row;
+        std::memcpy(
+            dstPixels + static_cast<size_t>(row) * stride,
+            payload.bgraPixels.data() + static_cast<size_t>(srcRow) * stride,
+            stride);
+    }
+
+    GlobalUnlock(mem.h);
+
+    if (!OpenClipboard(m_frameHwnd)) {
+        return;
+    }
+    struct ClipboardGuard {
+        ~ClipboardGuard() { CloseClipboard(); }
+    } clipGuard;
+
+    EmptyClipboard();
+    if (SetClipboardData(CF_DIB, mem.h)) {
+        // Clipboard now owns the HGLOBAL.
+        mem.h = nullptr;
+    }
 }
 
 LRESULT CALLBACK AppWindow::FrameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
